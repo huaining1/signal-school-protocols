@@ -188,6 +188,165 @@ const spiLabEnd = 88;
 const spiLabBits = [1, 0, 1, 0, 0, 1, 1, 0]; // 0xA6, MSB first
 const spiLabBitWidth = (spiLabEnd - spiLabStart) / spiLabBits.length;
 
+type CanFrameVariantId = "classic-base" | "classic-extended" | "fd-base" | "fd-extended";
+type CanFieldGroup = "start" | "arbitration" | "control" | "data" | "crc" | "ack" | "end";
+type CanDetailedField = {
+  label: string;
+  bits: string;
+  detail: string;
+  group: CanFieldGroup;
+  tone: "teal" | "blue" | "amber" | "violet";
+  weight?: number;
+};
+type CanFrameVariant = {
+  id: CanFrameVariantId;
+  shortName: string;
+  title: string;
+  subtitle: string;
+  identifier: string;
+  payload: string;
+  remote: string;
+  fields: CanDetailedField[];
+};
+
+const canFrameVariants: CanFrameVariant[] = [
+  {
+    id: "classic-base",
+    shortName: "2.0A 标准帧",
+    title: "经典 CAN 基础数据帧（CBFF）",
+    subtitle: "通常口语称 CAN 2.0A 标准帧：11 位标识符，最多 8 Byte。",
+    identifier: "11 bit",
+    payload: "0～8 Byte",
+    remote: "支持",
+    fields: [
+      { label: "SOF", bits: "1 bit", detail: "Start of Frame。总线空闲为隐性 1；发送一个显性 0，使所有节点同步并开始一帧。", group: "start", tone: "amber" },
+      { label: "BASE ID", bits: "11 bit", detail: "标准标识符，MSB 先发。它表示消息内容并参与逐位仲裁，不应简单理解成节点地址。", group: "arbitration", tone: "violet", weight: 3 },
+      { label: "RTR", bits: "1 bit", detail: "Remote Transmission Request。数据帧发送显性 0；经典远程帧发送隐性 1，因此相同 ID 下数据帧优先。", group: "arbitration", tone: "violet" },
+      { label: "IDE", bits: "1 bit", detail: "Identifier Extension。基础格式固定为显性 0；扩展格式在相应位置发送隐性 1。", group: "control", tone: "teal" },
+      { label: "r0", bits: "1 bit", detail: "保留位，经典基础格式中按规范发送显性 0。", group: "control", tone: "teal" },
+      { label: "DLC", bits: "4 bit", detail: "Data Length Code。经典 CAN 数据帧中表示 0～8 Byte；9～15 不是 9～15 Byte。", group: "control", tone: "teal", weight: 1.3 },
+      { label: "DATA", bits: "0～64 bit", detail: "0～8 个数据字节。CAN 只搬运字节，不规定大小端、信号缩放和物理含义，这些由上层约定。", group: "data", tone: "blue", weight: 4 },
+      { label: "CRC-15", bits: "15 bit", detail: "CRC 序列。接收节点用同一多项式计算并比较，用来发现帧内传输错误。", group: "crc", tone: "teal", weight: 2.2 },
+      { label: "CRC DEL", bits: "1 bit", detail: "CRC delimiter，固定为隐性 1。它属于 CRC 字段，也是格式检查点。", group: "crc", tone: "teal" },
+      { label: "ACK SLOT", bits: "1 bit", detail: "发送节点释放总线并发送隐性 1；任一正确接收整帧的节点可用显性 0 覆盖它。ACK 只证明链路层收到。", group: "ack", tone: "amber", weight: 1.3 },
+      { label: "ACK DEL", bits: "1 bit", detail: "ACK delimiter，固定为隐性 1。", group: "ack", tone: "amber" },
+      { label: "EOF", bits: "7 bit", detail: "End of Frame，7 个连续隐性位。到这里数据帧本体结束。", group: "end", tone: "violet", weight: 1.8 },
+    ],
+  },
+  {
+    id: "classic-extended",
+    shortName: "2.0B 扩展帧",
+    title: "经典 CAN 扩展数据帧（CEFF）",
+    subtitle: "CAN 2.0B 引入 29 位扩展标识符；Part B 同时也允许标准帧。",
+    identifier: "29 bit",
+    payload: "0～8 Byte",
+    remote: "支持",
+    fields: [
+      { label: "SOF", bits: "1 bit", detail: "一个显性位开始帧并同步各节点。", group: "start", tone: "amber" },
+      { label: "BASE ID", bits: "11 bit", detail: "29 位标识符的高 11 位，也称 base identifier。", group: "arbitration", tone: "violet", weight: 2.6 },
+      { label: "SRR", bits: "1 bit", detail: "Substitute Remote Request，经典扩展帧中固定为隐性 1。若同一基础 ID 的标准数据帧发送 RTR=0，它会在这里获胜。", group: "arbitration", tone: "violet" },
+      { label: "IDE", bits: "1 bit", detail: "扩展格式固定为隐性 1，表示后面还有 18 位标识符扩展。", group: "arbitration", tone: "violet" },
+      { label: "EXT ID", bits: "18 bit", detail: "标识符的低 18 位，与前面的 11 位共同组成 29 位 ID。", group: "arbitration", tone: "violet", weight: 3.4 },
+      { label: "RTR", bits: "1 bit", detail: "扩展数据帧为显性 0，扩展远程帧为隐性 1。", group: "arbitration", tone: "violet" },
+      { label: "r1", bits: "1 bit", detail: "扩展格式控制字段中的保留位，发送显性 0。", group: "control", tone: "teal" },
+      { label: "r0", bits: "1 bit", detail: "保留位，发送显性 0。", group: "control", tone: "teal" },
+      { label: "DLC", bits: "4 bit", detail: "经典 CAN 中编码 0～8 Byte 数据长度。", group: "control", tone: "teal", weight: 1.3 },
+      { label: "DATA", bits: "0～64 bit", detail: "0～8 个数据字节。扩展 ID 并没有增加经典 CAN 的载荷上限。", group: "data", tone: "blue", weight: 4 },
+      { label: "CRC-15", bits: "15 bit", detail: "15 位 CRC 序列；扩展帧更长、开销更大，但仍使用经典 CAN 的 CRC-15。", group: "crc", tone: "teal", weight: 2.2 },
+      { label: "CRC DEL", bits: "1 bit", detail: "固定隐性 1 的 CRC 分隔位。", group: "crc", tone: "teal" },
+      { label: "ACK SLOT", bits: "1 bit", detail: "正确接收者以显性 0 应答，发送者在此发送隐性 1。", group: "ack", tone: "amber", weight: 1.3 },
+      { label: "ACK DEL", bits: "1 bit", detail: "固定隐性 1 的 ACK 分隔位。", group: "ack", tone: "amber" },
+      { label: "EOF", bits: "7 bit", detail: "7 个隐性位结束帧。", group: "end", tone: "violet", weight: 1.8 },
+    ],
+  },
+  {
+    id: "fd-base",
+    shortName: "CAN FD 基础帧",
+    title: "CAN FD 基础数据帧（FBFF）",
+    subtitle: "保留 11 位标识符，把载荷扩展到 64 Byte，并可在数据阶段切换位率。",
+    identifier: "11 bit",
+    payload: "0～64 Byte",
+    remote: "不支持",
+    fields: [
+      { label: "SOF", bits: "1 bit", detail: "显性 0 开始帧，仍使用标称位时序。", group: "start", tone: "amber" },
+      { label: "BASE ID", bits: "11 bit", detail: "11 位标识符，仲裁规则与经典 CAN 相同。", group: "arbitration", tone: "violet", weight: 3 },
+      { label: "RRS", bits: "1 bit", detail: "Remote Request Substitution，固定发送显性 0。CAN FD 没有远程帧。", group: "arbitration", tone: "violet" },
+      { label: "IDE", bits: "1 bit", detail: "基础格式发送显性 0。", group: "control", tone: "teal" },
+      { label: "FDF", bits: "1 bit", detail: "FD Format，发送隐性 1，告诉 FD 控制器这是 CAN FD 帧而不是经典帧。", group: "control", tone: "teal" },
+      { label: "res", bits: "1 bit", detail: "保留位，发送显性 0。", group: "control", tone: "teal" },
+      { label: "BRS", bits: "1 bit", detail: "Bit Rate Switch。隐性 1 表示从该位采样点切换到数据位率；显性 0 表示整帧沿用标称位率。", group: "control", tone: "teal", weight: 1.2 },
+      { label: "ESI", bits: "1 bit", detail: "Error State Indicator。显性 0 表示发送节点 error active；隐性 1 表示 error passive。", group: "control", tone: "teal", weight: 1.2 },
+      { label: "DLC", bits: "4 bit", detail: "0～8 仍直接对应字节数；9～15 映射为 12、16、20、24、32、48、64 Byte。", group: "control", tone: "teal", weight: 1.4 },
+      { label: "DATA", bits: "0～512 bit", detail: "0～64 Byte。若应用长度不是 FD 可表示的离散长度，需要填充到下一档并由上层记录真实长度。", group: "data", tone: "blue", weight: 5 },
+      { label: "CRC-17/21", bits: "17 / 21 bit", detail: "载荷不超过 16 Byte 使用 CRC-17；20～64 Byte 使用 CRC-21。ISO CAN FD 的 CRC 字段还保护填充位计数。", group: "crc", tone: "teal", weight: 2.8 },
+      { label: "CRC DEL", bits: "1 bit", detail: "CRC 分隔位；随后回到标称位率完成 ACK 和帧尾。", group: "crc", tone: "teal" },
+      { label: "ACK SLOT", bits: "1 bit", detail: "正确接收 CAN FD 帧的节点发送显性 ACK。", group: "ack", tone: "amber", weight: 1.3 },
+      { label: "ACK DEL", bits: "1 bit", detail: "固定隐性 1。", group: "ack", tone: "amber" },
+      { label: "EOF", bits: "7 bit", detail: "7 个隐性位结束 CAN FD 帧。", group: "end", tone: "violet", weight: 1.8 },
+    ],
+  },
+  {
+    id: "fd-extended",
+    shortName: "CAN FD 扩展帧",
+    title: "CAN FD 扩展数据帧（FEFF）",
+    subtitle: "29 位标识符 + CAN FD 控制字段；既扩大 ID 空间，也扩大载荷。",
+    identifier: "29 bit",
+    payload: "0～64 Byte",
+    remote: "不支持",
+    fields: [
+      { label: "SOF", bits: "1 bit", detail: "显性 0 开始帧。", group: "start", tone: "amber" },
+      { label: "BASE ID", bits: "11 bit", detail: "29 位标识符的高 11 位。", group: "arbitration", tone: "violet", weight: 2.6 },
+      { label: "SRR", bits: "1 bit", detail: "位于经典 RTR 对应位置。CAN FD 扩展格式的接收判决不使用该位值；真正区分基础/扩展格式的是后面的 IDE。", group: "arbitration", tone: "violet" },
+      { label: "IDE", bits: "1 bit", detail: "隐性 1，表示使用扩展标识符。", group: "arbitration", tone: "violet" },
+      { label: "EXT ID", bits: "18 bit", detail: "标识符低 18 位，与 BASE ID 合成 29 位 ID。", group: "arbitration", tone: "violet", weight: 3.4 },
+      { label: "RRS", bits: "1 bit", detail: "固定显性 0；FD 格式不支持远程帧。", group: "arbitration", tone: "violet" },
+      { label: "FDF", bits: "1 bit", detail: "隐性 1，声明 FD 帧格式。", group: "control", tone: "teal" },
+      { label: "res", bits: "1 bit", detail: "保留位，显性 0。", group: "control", tone: "teal" },
+      { label: "BRS", bits: "1 bit", detail: "隐性 1 时启用更快的数据位率，显性 0 时不切换。", group: "control", tone: "teal", weight: 1.2 },
+      { label: "ESI", bits: "1 bit", detail: "发送节点错误状态：显性为 error active，隐性为 error passive。", group: "control", tone: "teal", weight: 1.2 },
+      { label: "DLC", bits: "4 bit", detail: "采用 CAN FD 长度映射，最大 64 Byte。", group: "control", tone: "teal", weight: 1.4 },
+      { label: "DATA", bits: "0～512 bit", detail: "0～64 Byte 数据。29 位 ID 与 64 Byte 载荷是两个独立维度。", group: "data", tone: "blue", weight: 5 },
+      { label: "CRC-17/21", bits: "17 / 21 bit", detail: "按载荷长度选择 CRC-17 或 CRC-21，并带 ISO CAN FD 的附加保护。", group: "crc", tone: "teal", weight: 2.8 },
+      { label: "CRC DEL", bits: "1 bit", detail: "CRC 分隔位，之后使用标称位时序。", group: "crc", tone: "teal" },
+      { label: "ACK SLOT", bits: "1 bit", detail: "正确接收者发送显性 ACK。", group: "ack", tone: "amber", weight: 1.3 },
+      { label: "ACK DEL", bits: "1 bit", detail: "固定隐性 1。", group: "ack", tone: "amber" },
+      { label: "EOF", bits: "7 bit", detail: "7 个隐性位结束帧。", group: "end", tone: "violet", weight: 1.8 },
+    ],
+  },
+];
+
+const canDlcMap = [
+  { dlc: 0, bytes: 0 }, { dlc: 1, bytes: 1 }, { dlc: 2, bytes: 2 }, { dlc: 3, bytes: 3 },
+  { dlc: 4, bytes: 4 }, { dlc: 5, bytes: 5 }, { dlc: 6, bytes: 6 }, { dlc: 7, bytes: 7 },
+  { dlc: 8, bytes: 8 }, { dlc: 9, bytes: 12 }, { dlc: 10, bytes: 16 }, { dlc: 11, bytes: 20 },
+  { dlc: 12, bytes: 24 }, { dlc: 13, bytes: 32 }, { dlc: 14, bytes: 48 }, { dlc: 15, bytes: 64 },
+];
+
+const canInterviewQuestions = [
+  { q: "CAN 2.0A 和 CAN 2.0B 到底有什么区别？", a: "2.0A 描述 11 位标识符的基础格式；2.0B 增加 29 位扩展格式，并同时包含基础格式。两者都属于经典 CAN，单帧数据仍最多 8 Byte；2.0B 不是更高波特率版本。" },
+  { q: "为什么说“CAN 2.0B 就是扩展帧”不够严谨？", a: "因为 Part B 定义并支持标准与扩展两种格式。日常交流里把 29 位帧简称为“2.0B 帧”很常见，但面试时应说明这是口语简化。" },
+  { q: "标准数据帧的完整字段是什么？IFS 算不算帧字段？", a: "SOF → 11-bit ID → RTR → IDE → r0 → DLC → DATA → CRC sequence → CRC delimiter → ACK slot → ACK delimiter → EOF。EOF 后才进入 IFS；其中最先的 Intermission 为 3 个隐性位，所以 IFS 不属于数据帧本体。" },
+  { q: "ID 越小优先级越高，任何时候都成立吗？", a: "它是对常见数据帧的简写。真正参与仲裁的是整个仲裁字段；显性 0 覆盖隐性 1。ID 相同后，还可能由 RTR、SRR、IDE 等位继续决定胜负。" },
+  { q: "相同 ID 的数据帧和远程帧谁赢？", a: "经典 CAN 中数据帧 RTR=0（显性），远程帧 RTR=1（隐性），所以数据帧赢。CAN FD 已取消远程帧，对应位置改为固定显性的 RRS。" },
+  { q: "相同 11 位前缀的标准帧和扩展帧谁赢？", a: "标准帧优先。标准数据帧可在 RTR/SRR 位置取胜；若标准帧是远程帧，则通常在 IDE 位以显性 0 战胜扩展帧的隐性 1。" },
+  { q: "两个节点使用完全相同的 ID 同时发送会怎样？", a: "仲裁阶段无法区分它们。如果后续每一位也完全相同，且还有其他接收节点提供 ACK，它们可能像一个发送者一样完成；若数据或控制位不同，发送隐性却读到显性的节点会检测位错误并触发错误处理。因此系统设计应避免多个生产者用同一 ID 发送不同内容。" },
+  { q: "ACK 到底证明了什么？", a: "只证明至少一个其他节点在链路层正确接收了该帧。它不证明目标应用存在、验收过滤器接纳、软件读取、业务处理完成，更不是端到端响应。" },
+  { q: "节点的验收过滤器不接收某个 ID，还会 ACK 吗？", a: "通常会。控制器先校验帧并参与 ACK，再用验收过滤决定是否把消息交给接收缓冲区。ACK 因此不能证明某个特定节点收到了该 ID。" },
+  { q: "为什么只有一个 CAN 节点时常持续 ACK Error？", a: "发送节点不会给自己提供 ACK；总线上没有另一个正确接收者把 ACK slot 拉成显性，所以发送器报告 ACK 错误并自动重发。调试时可用控制器的 loopback/silent 模式，但它不等价于真实总线。" },
+  { q: "经典 CAN 有哪四种帧？", a: "数据帧、远程帧、错误帧、过载帧。远程帧只存在于经典 CAN；现代上层协议通常更偏向显式请求/响应数据帧。" },
+  { q: "位填充规则是什么，覆盖哪些范围？", a: "经典 CAN 从 SOF 到 CRC sequence，连续出现 5 个相同位后插入 1 个相反的 stuff bit；接收端删除它。CRC delimiter、ACK 和 EOF 等固定格式区不使用这种动态填充。CAN FD 的 CRC 区还有固定填充位与填充计数保护。" },
+  { q: "CAN 能检测哪五类错误？", a: "Bit Error（发送与回读不符）、Stuff Error（违反填充规则）、CRC Error、Form Error（固定格式位非法）、ACK Error（发送者未见显性 ACK）。仲裁中发送隐性却读到显性不算位错误，而是正常输掉仲裁。" },
+  { q: "Error Active、Error Passive、Bus Off 怎么区分？", a: "TEC 与 REC 都小于 128 时为 error active；任一达到 128 进入 error passive；TEC 达到 256 进入 bus off 并停止影响总线。各类错误对计数器的加减权重不同，不能简单理解为“一次错误加一”。" },
+  { q: "主动错误标志和被动错误标志有什么差别？", a: "Error-active 节点发送 6 个显性位，故意破坏当前帧让全网察觉；error-passive 节点发送 6 个隐性位，本身不能覆盖正常流量，从而限制故障节点继续扰乱总线。" },
+  { q: "Bus Off 后如何恢复？", a: "协议层要求节点观察到 128 次“11 个连续隐性位”的恢复条件后才可重新参与；具体 MCU 还可能要求软件重新初始化或显式请求恢复。工程上应先消除根因，避免无条件快速重连。" },
+  { q: "CAN FD 比经典 CAN 多了哪些关键控制位？", a: "FDF 区分 FD 格式，BRS 决定是否切换数据位率，ESI 报告发送节点的错误状态；RTR 被 RRS 取代，因此 CAN FD 没有远程帧。" },
+  { q: "CAN FD 的 DLC=15 是 15 Byte 吗？", a: "不是。DLC 0～8 直接对应 0～8 Byte；9～15 依次对应 12、16、20、24、32、48、64 Byte。应用长度不在这些档位时通常填充到下一档。" },
+  { q: "经典 CAN 节点能和 CAN FD 节点混在同一总线吗？", a: "FD 控制器可以发送经典帧，所以全网只发经典帧时通常可以共存；普通经典节点无法解析 FD 帧，见到 FDF 等位会报错并破坏通信，除非它是 FD-tolerant 或在 FD 通信时保持静默。" },
+  { q: "为什么 CAN FD 仲裁正常，一开 BRS 高速数据段就失败？", a: "重点检查数据阶段的独立位时序、FD 收发器带宽、支线与终端、传播延迟、振铃以及发送延迟补偿 TDC。标称阶段能工作只说明低速部分成立，不能证明高速数据阶段还有足够采样裕量。" },
+  { q: "断电测 CAN_H 与 CAN_L 为什么常见约 60 Ω？", a: "高速 CAN 主干两端各有一个 120 Ω 终端，两者从任一节点看是并联，等效约 60 Ω。若测到约 120 Ω，常见是少了一端；明显更低可能终端过多，但测量还会受板上其他电路影响。" },
+  { q: "采样点、SJW 与 TQ 分别是什么？", a: "一个位时间由多个 Time Quantum 组成；采样点通常位于 Phase_Seg1 结束处；SJW 是重同步时单次允许调整的最大 TQ 数。采样点配置必须结合位率、传播延迟、振荡器误差和网络拓扑。" },
+];
+
 const protocols: Protocol[] = [
   {
     id: "uart",
@@ -393,17 +552,17 @@ const protocols: Protocol[] = [
     fullName: "控制器局域网络",
     kicker: "多节点广播，靠优先级无损仲裁",
     tagline: "像多人无线电：大家都能发言，编号更重要的消息先说，而且不会把消息撞坏。",
-    summary: "CAN 是面向消息的多主总线。节点广播带标识符的帧，标识符既表示内容也参与优先级仲裁。物理层使用 CAN_H/CAN_L 差分信号，抗干扰能力强。",
+    summary: "CAN 是面向消息的多主总线。经典 CAN 支持 11 位基础帧与 29 位扩展帧、每帧最多 8 Byte；CAN FD 延续同一套仲裁思想，把载荷扩展到 64 Byte，并可在数据阶段切换到更高位率。控制器还在硬件中完成仲裁、CRC、ACK、错误计数和自动重发。",
     analogy: "多个节点可以同时开口。发送隐性位的节点若听到总线上是显性位，就主动退出；获胜者继续发送，因此仲裁阶段不会破坏最终消息。",
     timingBasis: "协议级严格仲裁片段 · 节点 A 发送标准 ID 0x123，节点 B 发送 0x12B。两者在第一个不同 ID 位相遇：A 发显性 0，B 发隐性 1；总线读回 0，因此 B 立即退出。下方完整帧另作结构说明。",
     accent: "#147f76",
     soft: "#e8f6f3",
     facts: [
-      { label: "同步方式", value: "位同步", help: "各节点从边沿重新同步" },
-      { label: "基本连线", value: "CAN_H / CAN_L", help: "总线两端各 120 Ω" },
-      { label: "常见拓扑", value: "多主总线", help: "短支线、主干结构" },
-      { label: "通信方式", value: "广播", help: "接收者按标识符过滤" },
-      { label: "优先级", value: "ID 越小越高", help: "显性 0 覆盖隐性 1" },
+      { label: "标识符", value: "11 / 29 bit", help: "内容标签，不是节点地址" },
+      { label: "经典载荷", value: "0～8 Byte", help: "CRC-15，可有远程帧" },
+      { label: "CAN FD 载荷", value: "0～64 Byte", help: "CRC-17/21，无远程帧" },
+      { label: "总线访问", value: "多主广播", help: "显性 0 覆盖隐性 1" },
+      { label: "物理连接", value: "差分主干", help: "CAN_H/L，两端各 120 Ω" },
     ],
     pins: [
       { name: "CAN_TX / CAN_RX", role: "控制器与收发器之间的逻辑信号", direction: "芯片内部侧", must: true },
@@ -433,14 +592,15 @@ const protocols: Protocol[] = [
       { label: "A 继续", start: canDataStart + canBitWidth * 9, end: canDataEnd, title: "总线继续呈现获胜 ID 0x123", detail: "下方 CAN_H/CAN_L 与总线逻辑逐位对应：显性时两线分开，隐性时两线回到约 2.5 V。" },
       { label: "继续完整帧", start: canDataEnd, end: 100, title: "仲裁字段之后还有控制、数据、CRC、ACK 与 EOF", detail: "为保持每个位可读，本图到 11 位标识符结束；完整帧结构在下一节展示，不能把压缩字段误当成逐位波形。" },
     ],
-    frameTitle: "经典 CAN 数据帧的逻辑组成（简化）",
+    frameTitle: "CAN 2.0A 标准数据帧的字段摘要",
     frame: [
       { label: "SOF", bits: "1 bit", detail: "显性 0", tone: "amber", weight: 1 },
-      { label: "ARBITRATION", bits: "ID + 控制", detail: "标准 ID 11 位，扩展 ID 29 位", tone: "violet", weight: 4 },
-      { label: "CONTROL", bits: "含 DLC", detail: "指出数据长度等信息", tone: "teal", weight: 2 },
-      { label: "DATA", bits: "0～8 bytes", detail: "经典 CAN；CAN FD 可到 64 字节", tone: "blue", weight: 5 },
-      { label: "CRC", bits: "校验", detail: "检测传输错误", tone: "teal", weight: 2 },
-      { label: "ACK + EOF", bits: "确认 / 结束", detail: "接收节点确认，7 个隐性位结束", tone: "amber", weight: 2 },
+      { label: "ARBITRATION", bits: "11-bit ID + RTR", detail: "RTR=0 数据帧，RTR=1 远程帧", tone: "violet", weight: 4 },
+      { label: "CONTROL", bits: "IDE + r0 + DLC", detail: "标准格式 IDE=0，DLC 编码 0～8 Byte", tone: "teal", weight: 2.4 },
+      { label: "DATA", bits: "0～8 Byte", detail: "经典 CAN 数据字段", tone: "blue", weight: 5 },
+      { label: "CRC", bits: "15 bit + delimiter", detail: "CRC 序列后还有 1 个隐性分隔位", tone: "teal", weight: 2.3 },
+      { label: "ACK", bits: "slot + delimiter", detail: "正确接收者在 ACK slot 发送显性位", tone: "amber", weight: 1.8 },
+      { label: "EOF", bits: "7 bit", detail: "7 个隐性位结束帧；之后才是 IFS", tone: "violet", weight: 1.5 },
     ],
     steps: [
       { title: "所有节点监听总线", detail: "总线空闲时，任何节点都可以开始发送，CAN 没有固定主机。" },
@@ -449,8 +609,8 @@ const protocols: Protocol[] = [
       { title: "所有节点校验并过滤", detail: "硬件检查 CRC、格式和位填充；应用根据 ID 决定是否使用数据。" },
       { title: "错误节点受约束", detail: "错误计数器会让持续故障节点从 error active 逐步进入 error passive，严重时 bus off。" },
     ],
-    rules: ["总线主干两端各放一个 120 Ω 终端，不能每个节点都放", "支线应尽量短", "所有节点必须使用兼容的波特率与采样点", "标识符表示消息内容，不是简单的设备地址"],
-    pitfalls: ["把 ID 当成节点地址", "终端电阻数量或位置错误", "A/B 类似概念套到 CAN_H/CAN_L", "只看 ACK 就认为应用层已经处理"],
+    rules: ["显性 0 覆盖隐性 1，仲裁失败不是传输错误", "总线主干两端各放一个 120 Ω 终端，不能每个节点都放", "所有节点必须使用兼容的位率与采样点", "标识符表示消息内容，不是简单的设备地址"],
+    pitfalls: ["把 CAN 2.0B 误解成更高速的 CAN", "把 ID 当成节点地址", "终端电阻数量或位置错误", "只看 ACK 就认为目标应用已经处理", "经典节点未静默却在总线上发送 CAN FD 帧"],
     useCases: ["汽车电子", "工业控制", "机器人", "医疗与电梯控制"],
     checklist: ["断电测 CAN_H 与 CAN_L 之间约 60 Ω（两个 120 Ω 并联）", "检查位率与采样点", "观察是否有 error frame", "确认 ID 优先级规划", "区分经典 CAN 与 CAN FD"],
     byteOrder: "msb",
@@ -613,6 +773,9 @@ const glossary = [
   ["CPOL", "SPI 时钟极性：决定 SCLK 在空闲期间保持低电平还是高电平。"],
   ["CPHA", "SPI 时钟相位：决定在第一个还是第二个 SCLK 边沿采样数据。"],
   ["dummy byte", "为了继续产生时钟而发送的占位字节；常见于 SPI 读操作。"],
+  ["RTR / RRS", "经典 CAN 用 RTR 区分数据帧与远程帧；CAN FD 不支持远程帧，对应位置改为固定显性的 RRS。"],
+  ["IDE / FDF", "CAN 中 IDE 区分 11/29 位标识符格式；CAN FD 中 FDF 用来区分经典帧与 FD 帧。"],
+  ["BRS / ESI", "CAN FD 的位率切换位 / 错误状态指示位；BRS 可启用更快数据位率，ESI 报告发送节点错误状态。"],
 ];
 
 function levelTop(value: number) {
@@ -903,6 +1066,240 @@ function SpiModeLab() {
   );
 }
 
+function CanDeepDive() {
+  const [variantId, setVariantId] = useState<CanFrameVariantId>("classic-base");
+  const [activeFieldIndex, setActiveFieldIndex] = useState(0);
+  const variant = canFrameVariants.find((item) => item.id === variantId) ?? canFrameVariants[0];
+  const activeField = variant.fields[activeFieldIndex] ?? variant.fields[0];
+  const fieldGroupLabels: Record<CanFieldGroup, string> = {
+    start: "帧开始",
+    arbitration: "仲裁字段",
+    control: "控制字段",
+    data: "数据字段",
+    crc: "CRC 字段",
+    ack: "ACK 字段",
+    end: "帧结束",
+  };
+
+  function chooseVariant(next: CanFrameVariantId) {
+    setVariantId(next);
+    setActiveFieldIndex(0);
+  }
+
+  return (
+    <section className="lesson-block can-deep-dive" aria-labelledby="can-deep-title">
+      <div className="section-heading">
+        <span className="section-index">03 · CAN 专题课</span>
+        <h3 id="can-deep-title">从 CAN 2.0A / 2.0B，一直学到 CAN FD 与错误隔离</h3>
+        <p>先逐位拆帧，再回答仲裁、位填充、CRC、ACK、错误状态、位时序和兼容性。下面的“位数”是规范含义；彩色块宽度为可读性做了压缩，不代表真实时间比例。</p>
+      </div>
+
+      <div className="can-precision-note">
+        <div><span>先校正表述</span><strong>你给出的 2.0A 结构主线正确，但面试时要把这四处说完整</strong></div>
+        <ol>
+          <li><span>01</span><p><b>数据帧在 EOF 结束</b>；IFS 是帧后空间，不是数据帧字段。IFS 最先是 3 个隐性位的 Intermission。</p></li>
+          <li><span>02</span><p><b>CRC 字段 = 15 位 CRC sequence + 1 位 CRC delimiter</b>，不能只说“CRC 校验”。</p></li>
+          <li><span>03</span><p><b>ACK 字段 = ACK slot + ACK delimiter</b>。发送者在 slot 发隐性位，正确接收者用显性位覆盖。</p></li>
+          <li><span>04</span><p><b>DLC 是长度代码</b>。经典 CAN 中 0～8 对应字节数；CAN FD 的 9～15 使用离散映射，不可直接当字节数。</p></li>
+        </ol>
+      </div>
+
+      <div className="can-frame-picker" role="tablist" aria-label="选择 CAN 帧格式">
+        {canFrameVariants.map((item) => (
+          <button
+            key={item.id}
+            type="button"
+            role="tab"
+            aria-selected={variantId === item.id}
+            aria-controls="can-frame-panel"
+            className={variantId === item.id ? "active" : ""}
+            onClick={() => chooseVariant(item.id)}
+          >
+            <span>{item.id.startsWith("fd") ? "CAN FD" : "CLASSIC"}</span>
+            <strong>{item.shortName}</strong>
+            <small>{item.identifier} ID · {item.payload}</small>
+          </button>
+        ))}
+      </div>
+
+      <div id="can-frame-panel" className="can-frame-panel" role="tabpanel">
+        <div className="can-frame-heading">
+          <div><span className="section-index">当前帧格式</span><h4>{variant.title}</h4><p>{variant.subtitle}</p></div>
+          <dl>
+            <div><dt>标识符</dt><dd>{variant.identifier}</dd></div>
+            <div><dt>最大载荷</dt><dd>{variant.payload}</dd></div>
+            <div><dt>远程帧</dt><dd>{variant.remote}</dd></div>
+          </dl>
+        </div>
+
+        <div className="can-frame-scroll" aria-label={`${variant.title}逐字段结构`}>
+          <div className="can-frame-track">
+            {variant.fields.map((field, index) => (
+              <button
+                key={`${field.label}-${index}`}
+                type="button"
+                className={`can-frame-field tone-${field.tone} ${index === activeFieldIndex ? "active" : ""}`}
+                style={{ flexGrow: field.weight ?? 1 }}
+                aria-pressed={index === activeFieldIndex}
+                onClick={() => setActiveFieldIndex(index)}
+              >
+                <small>{fieldGroupLabels[field.group]}</small>
+                <strong>{field.label}</strong>
+                <span>{field.bits}</span>
+              </button>
+            ))}
+            <span className="can-after-frame" aria-hidden="true">→</span>
+            <div className="can-ifs-block" title="Intermission 是帧间空间的一部分，不属于数据帧本体">
+              <small>帧后空间</small><strong>INTERMISSION</strong><span>3 recessive bits</span>
+            </div>
+          </div>
+        </div>
+
+        <div className="can-field-reading" aria-live="polite">
+          <span>{fieldGroupLabels[activeField.group]}</span>
+          <div><strong>{activeField.label} · {activeField.bits}</strong><p>{activeField.detail}</p></div>
+          <small>点击上方任一字段查看说明</small>
+        </div>
+        <div className="can-field-legend" aria-label="字段颜色图例">
+          <span><i className="tone-amber" />开始 / 应答</span><span><i className="tone-violet" />仲裁 / 结束</span><span><i className="tone-teal" />控制 / 校验</span><span><i className="tone-blue" />有效数据</span><em>EOF 后的虚线框不是帧字段</em>
+        </div>
+      </div>
+
+      <div className="can-compare-section">
+        <div><span className="section-index">2.0A VS 2.0B</span><h4>2.0B 不是“更快的 CAN”，核心变化是 11 位变 29 位标识符</h4><p>严格地说，CAN 2.0 规范的 Part B 同时描述基础格式和扩展格式；下表用“2.0B 扩展帧”指最常被问到的 29 位格式。</p></div>
+        <div className="can-table-scroll">
+          <table>
+            <thead><tr><th>对比项</th><th>CAN 2.0A / 基础格式</th><th>CAN 2.0B / 扩展格式</th><th>面试要点</th></tr></thead>
+            <tbody>
+              <tr><th>标识符</th><td>11 bit，共 2,048 个理论取值</td><td>29 bit，共约 5.37 亿个理论取值</td><td>ID 是消息标签与优先级，不是设备地址</td></tr>
+              <tr><th>仲裁字段</th><td>11-bit ID + RTR</td><td>11-bit Base ID + SRR + IDE + 18-bit Ext ID + RTR</td><td>扩展 ID 仍按从高到低逐位仲裁</td></tr>
+              <tr><th>控制字段</th><td>IDE + r0 + DLC</td><td>r1 + r0 + DLC；IDE 已位于仲裁字段</td><td>两种帧的字段边界并不完全相同</td></tr>
+              <tr><th>数据与 CRC</th><td>0～8 Byte，CRC-15</td><td>0～8 Byte，CRC-15</td><td>扩展 ID 不会把经典 CAN 载荷变大</td></tr>
+              <tr><th>效率</th><td>帧较短、总线占用更少</td><td>至少多 20 个未填充位，延迟和带宽开销更高</td><td>能用 11 位规划清楚时，不必只为“更高级”选 29 位</td></tr>
+              <tr><th>兼容历史</th><td>早期 Part A 控制器只理解基础格式</td><td>历史上有 2.0B-active 与 2.0B-passive 说法</td><td>passive 可容忍扩展帧但不处理；现代控制器通常支持两种格式</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div className="can-compare-section can-fd-compare">
+        <div><span className="section-index">CLASSIC CAN VS CAN FD</span><h4>FD 的“Flexible”来自载荷扩大与帧内可选位率切换</h4><p>仲裁仍在所有节点都能可靠参与的标称位率下进行；只有 BRS=1 时，后续数据阶段才使用更快的位时序，ACK 与帧尾回到标称位率。</p></div>
+        <div className="can-rate-track" aria-label="CAN FD 帧内位率切换示意">
+          <div className="nominal"><small>标称位率</small><strong>SOF · 仲裁 · 控制前段</strong></div>
+          <div className="data-rate"><small>BRS=1 后的数据位率</small><strong>ESI · DLC · DATA · CRC</strong></div>
+          <div className="nominal end"><small>回到标称位率</small><strong>ACK · EOF · IFS</strong></div>
+        </div>
+        <div className="can-table-scroll">
+          <table>
+            <thead><tr><th>能力</th><th>经典 CAN</th><th>CAN FD</th></tr></thead>
+            <tbody>
+              <tr><th>标识符</th><td>11 bit 或 29 bit</td><td>仍是 11 bit 或 29 bit</td></tr>
+              <tr><th>数据字段</th><td>0～8 Byte</td><td>0～64 Byte</td></tr>
+              <tr><th>位率</th><td>整帧使用同一标称位率，经典高速 CAN 常见上限 1 Mbit/s</td><td>仲裁使用标称位率；BRS=1 时数据与 CRC 阶段可使用更高位率</td></tr>
+              <tr><th>远程帧</th><td>支持，RTR=1</td><td>不支持，RTR 位置由固定显性的 RRS 取代</td></tr>
+              <tr><th>DLC</th><td>0～8 直接表示字节数；9～15 仍不表示更长载荷</td><td>0～8 直接映射；9～15 映射到 12～64 Byte</td></tr>
+              <tr><th>新增控制</th><td>无 FDF / BRS / ESI</td><td>FDF 区分格式，BRS 切位率，ESI 指示发送者错误状态</td></tr>
+              <tr><th>CRC</th><td>CRC-15</td><td>≤16 Byte 用 CRC-17；20～64 Byte 用 CRC-21，并加强填充保护</td></tr>
+              <tr><th>兼容性</th><td>普通经典控制器不能解析 FD 帧</td><td>FD 控制器可收发经典帧；发送 FD 帧时需确保经典节点容忍或静默</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div className="can-dlc-area">
+          <div><span className="section-index">CAN FD DLC MAP</span><h4>四位 DLC 如何表示 64 Byte</h4><p>0～8 一一对应；从 9 开始使用离散档位。比如 10 Byte 业务数据需要装进 DLC=9 的 12 Byte 数据字段，剩余部分由上层约定填充。</p></div>
+          <div className="can-dlc-grid">
+            {canDlcMap.map((item) => <div key={item.dlc} className={item.dlc > 8 ? "extended" : ""}><span>DLC {item.dlc.toString(16).toUpperCase()}</span><strong>{item.bytes}</strong><small>Byte</small></div>)}
+          </div>
+        </div>
+      </div>
+
+      <div className="can-arbitration-section">
+        <div><span className="section-index">仲裁不只看 ID 数字</span><h4>四种同发场景，把优先级一次说透</h4></div>
+        <div className="can-arbitration-grid">
+          <article><span>场景 01</span><strong>不同 ID：更早发出显性 0 的帧赢</strong><p>每个节点边发边读。发送隐性 1 却读回显性 0 的节点退出，获胜帧不被破坏，所以称“无损仲裁”。</p><div><b>0x123</b><i>胜</i><b className="lose">0x12B</b></div></article>
+          <article><span>场景 02</span><strong>相同 ID：数据帧胜远程帧</strong><p>经典 CAN 的数据帧 RTR=0，远程帧 RTR=1。显性 0 覆盖隐性 1，数据无需等请求即可直接发送。</p><div><b>RTR 0</b><i>胜</i><b className="lose">RTR 1</b></div></article>
+          <article><span>场景 03</span><strong>同一 11 位前缀：标准帧胜扩展帧</strong><p>标准数据帧在 RTR/SRR 位置获胜；标准远程帧则在 IDE 位置获胜。这是“ID 越小越高”没有说完的部分。</p><div><b>IDE 0</b><i>胜</i><b className="lose">IDE 1</b></div></article>
+          <article><span>场景 04</span><strong>完全相同 ID：仲裁无法区分生产者</strong><p>若后续位不同会触发位错误；若完全相同，线路上看起来仍是一帧。协议设计应保证一个 ID 的生产责任清晰。</p><div><b>同 ID</b><i>继续比较</i><b className="lose">DATA</b></div></article>
+        </div>
+      </div>
+
+      <div className="can-reliability-section">
+        <div><span className="section-index">可靠性机制</span><h4>CAN 不是“有 CRC 就可靠”，而是多层检查 + 错误隔离</h4></div>
+        <div className="can-reliability-grid">
+          <article className="can-stuff-card">
+            <span>BIT STUFFING</span><strong>连续 5 个相同位后，插入 1 个相反位</strong>
+            <div className="can-bit-chips" aria-label="五个 0 后插入一个 1 的位填充示例"><b>0</b><b>0</b><b>0</b><b>0</b><b>0</b><b className="stuff">1<small>stuff</small></b><b>0</b><i>时间 →</i></div>
+            <p>经典 CAN 的动态位填充覆盖 SOF 到 CRC sequence。插入位不属于原始数据，接收端会删除；若预期位置没有相反位，就产生 Stuff Error。CAN FD 的 CRC 区另有固定填充位和填充计数保护。</p>
+          </article>
+          <article className="can-error-types">
+            <span>FIVE ERROR CHECKS</span><strong>五种高频错误类型</strong>
+            <dl>
+              <div><dt>BIT</dt><dd>发送值与总线回读不符；正常仲裁与 ACK 覆盖除外</dd></div>
+              <div><dt>STUFF</dt><dd>该插入相反位的位置仍出现相同位</dd></div>
+              <div><dt>CRC</dt><dd>接收端计算结果与帧内 CRC 不一致</dd></div>
+              <div><dt>FORM</dt><dd>CRC delimiter、ACK delimiter、EOF 等固定格式位非法</dd></div>
+              <div><dt>ACK</dt><dd>发送者在 ACK slot 没有读到任何显性应答</dd></div>
+            </dl>
+          </article>
+        </div>
+
+        <div className="can-error-state">
+          <div><span className="section-index">FAULT CONFINEMENT</span><h4>错误多的节点会逐步失去“破坏总线”的能力</h4><p>TEC 是发送错误计数器，REC 是接收错误计数器。不同错误的加减幅度不同，发送侧严重错误通常受罚更重。</p></div>
+          <div className="can-state-flow">
+            <article className="active"><span>正常参与</span><strong>ERROR ACTIVE</strong><p>TEC &lt; 128 且 REC &lt; 128</p><small>可发 6 个显性位的主动错误标志</small></article>
+            <i><b>任一计数 ≥ 128</b>→</i>
+            <article className="passive"><span>限制影响</span><strong>ERROR PASSIVE</strong><p>TEC ≥ 128 或 REC ≥ 128</p><small>只能发 6 个隐性位的被动错误标志</small></article>
+            <i><b>TEC ≥ 256</b>→</i>
+            <article className="off"><span>隔离故障</span><strong>BUS OFF</strong><p>停止发送并不再影响总线</p><small>满足恢复观察条件后，通常还需软件策略允许重入</small></article>
+          </div>
+        </div>
+      </div>
+
+      <div className="can-bit-timing-section">
+        <div><span className="section-index">BIT TIMING</span><h4>波特率相同还不够，采样点与重同步参数也要兼容</h4><p>一个 CAN 位被切成多个 Time Quantum（TQ）。下图是概念分段，不代表某个固定配置；具体数值要根据控制器时钟、总线长度、收发器延迟与振荡器误差计算。</p></div>
+        <div className="can-bit-time-bar" aria-label="CAN 位时间的四个时间段">
+          <div className="sync"><span>SYNC_SEG</span><strong>1 TQ</strong></div>
+          <div className="prop"><span>PROP_SEG</span><strong>传播补偿</strong></div>
+          <div className="phase-one"><span>PHASE_SEG1</span><strong>可重同步延长</strong></div>
+          <div className="phase-two"><span>PHASE_SEG2</span><strong>可重同步缩短</strong></div>
+          <i><b>采样点</b></i>
+        </div>
+        <div className="can-timing-grid">
+          <article><strong>TQ / Time Quantum</strong><p>控制器时钟经预分频得到的最小时间单位；总 TQ 数与预分频共同决定位率。</p></article>
+          <article><strong>Sample Point</strong><p>位值通常在 Phase_Seg1 结束处采样。位置太早或太晚都会吃掉传播与振铃裕量。</p></article>
+          <article><strong>SJW</strong><p>同步跳转宽度，限定一次重同步最多调整多少 TQ，用于跟踪各节点时钟微小偏差。</p></article>
+          <article><strong>Nominal / Data Timing</strong><p>CAN FD 分别配置仲裁阶段和数据阶段位时序；两套参数不能只按频率成比例照搬。</p></article>
+          <article><strong>TDC</strong><p>高速数据阶段的发送延迟补偿，帮助发送节点把回读采样移到更合适的位置。</p></article>
+          <article><strong>Topology</strong><p>主干、两端终端、短支线决定反射与传播延迟。更快的数据率通常要求更紧凑的物理网络。</p></article>
+        </div>
+      </div>
+
+      <div className="can-interview-section">
+        <div><span className="section-index">面试题库 · 22 题</span><h4>不要只背结论，展开每题检查自己能否讲清“为什么”</h4><p>建议先口述答案，再展开核对。真正高频的追问往往藏在 RTR、SRR、IDE、ACK、错误计数与 CAN FD 兼容性里。</p></div>
+        <div className="can-interview-list">
+          {canInterviewQuestions.map((item, index) => (
+            <details key={item.q}>
+              <summary><span>Q{String(index + 1).padStart(2, "0")}</span><strong>{item.q}</strong><i>＋</i></summary>
+              <p>{item.a}</p>
+            </details>
+          ))}
+        </div>
+      </div>
+
+      <div className="can-source-note">
+        <strong>规范口径与继续阅读</strong>
+        <p>本节采用当前常用术语 CBFF / CEFF / FBFF / FEFF，并把历史上常说的 CAN 2.0A / 2.0B 映射到基础与扩展格式。ISO 与非 ISO 的早期 CAN FD 在 CRC 保护上不兼容，现代新设计应使用 ISO CAN FD。</p>
+        <div>
+          <a href="https://www.can-cia.org/can-knowledge/can-cc" target="_blank" rel="noreferrer">CiA：经典 CAN 帧格式 ↗</a>
+          <a href="https://www.can-cia.org/can-knowledge/can-fd-the-basic-idea" target="_blank" rel="noreferrer">CiA：CAN FD 原理与字段 ↗</a>
+          <a href="https://can-cia.org/can-knowledge/cyclic-redundancy-check-crc-in-can-frames" target="_blank" rel="noreferrer">CiA：CAN CRC 机制 ↗</a>
+          <a href="https://www.bosch-semiconductors.com/products/ip-modules/can-protocols/can-fd/" target="_blank" rel="noreferrer">Bosch：CAN FD 协议 ↗</a>
+        </div>
+      </div>
+    </section>
+  );
+}
+
 function ByteLab({ protocol }: { protocol: Protocol }) {
   const [value, setValue] = useState(0xA3);
   const bits = value.toString(2).padStart(8, "0").split("");
@@ -1076,10 +1473,12 @@ export default function Home() {
           <TimingDiagram key={protocol.id} protocol={protocol} />
           {protocol.id === "spi" && <SpiModeLab />}
 
-          <section className="lesson-block frame-section">
-            <div className="section-heading"><span className="section-index">03 · 拆开一帧</span><h3>{protocol.frameTitle}</h3><p>把鼠标停在字段上可查看它的职责；字段宽度仅用于帮助理解，并非严格时间比例。</p></div>
-            <div className="frame-strip">{protocol.frame.map((part) => <div key={part.label} className={`frame-part tone-${part.tone}`} style={{ flexGrow: part.weight ?? 1 }} title={part.detail}><strong>{part.label}</strong><span>{part.bits}</span><small>{part.detail}</small></div>)}</div>
-          </section>
+          {protocol.id === "can" ? <CanDeepDive /> : (
+            <section className="lesson-block frame-section">
+              <div className="section-heading"><span className="section-index">03 · 拆开一帧</span><h3>{protocol.frameTitle}</h3><p>把鼠标停在字段上可查看它的职责；字段宽度仅用于帮助理解，并非严格时间比例。</p></div>
+              <div className="frame-strip">{protocol.frame.map((part) => <div key={part.label} className={`frame-part tone-${part.tone}`} style={{ flexGrow: part.weight ?? 1 }} title={part.detail}><strong>{part.label}</strong><span>{part.bits}</span><small>{part.detail}</small></div>)}</div>
+            </section>
+          )}
 
           <section className="lesson-block process-section">
             <div className="section-heading"><span className="section-index">04 · 完整过程</span><h3>一次通信到底怎么发生</h3></div>

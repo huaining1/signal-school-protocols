@@ -39,6 +39,14 @@ type Protocol = {
   byteOrder: "lsb" | "msb" | "config";
 };
 
+type FontSizeMode = "small" | "medium" | "large";
+
+const fontSizeOptions: { id: FontSizeMode; label: string; glyph: string }[] = [
+  { id: "small", label: "小字号", glyph: "A−" },
+  { id: "medium", label: "标准字号", glyph: "A" },
+  { id: "large", label: "大字号", glyph: "A+" },
+];
+
 function clockPoints(start: number, end: number, cycles: number, idle = 1): Point[] {
   const points: Point[] = [{ t: 0, v: idle }, { t: start, v: 0 }];
   const half = (end - start) / (cycles * 2);
@@ -603,6 +611,7 @@ function Quiz() {
 export default function Home() {
   const [activeId, setActiveId] = useState("i2c");
   const [visited, setVisited] = useState<string[]>(["i2c"]);
+  const [fontSize, setFontSize] = useState<FontSizeMode>("medium");
   const protocol = useMemo(() => protocols.find((item) => item.id === activeId) ?? protocols[1], [activeId]);
 
   useEffect(() => {
@@ -610,7 +619,17 @@ export default function Home() {
     if (saved) {
       try { setVisited(JSON.parse(saved)); } catch { /* ignore invalid local data */ }
     }
+
+    const savedFontSize = window.localStorage.getItem("signal-school-font-size");
+    if (fontSizeOptions.some((option) => option.id === savedFontSize)) {
+      setFontSize(savedFontSize as FontSizeMode);
+    }
   }, []);
+
+  function chooseFontSize(next: FontSizeMode) {
+    setFontSize(next);
+    window.localStorage.setItem("signal-school-font-size", next);
+  }
 
   function chooseProtocol(id: string) {
     setActiveId(id);
@@ -625,7 +644,7 @@ export default function Home() {
   const progress = Math.round((visited.length / protocols.length) * 100);
 
   return (
-    <div className="site-shell">
+    <div className="site-shell" data-font-size={fontSize}>
       <aside className="sidebar">
         <a className="brand" href="#top" aria-label="信号小课堂首页"><span className="brand-mark">S</span><span>信号小课堂<small>通信协议入门</small></span></a>
         <div className="sidebar-progress"><div><span>学习进度</span><strong>{visited.length} / {protocols.length}</strong></div><div className="progress-track"><i style={{ width: `${progress}%` }} /></div><p>每打开一种协议，就点亮一节课程。</p></div>
@@ -637,7 +656,28 @@ export default function Home() {
       </aside>
 
       <main id="top" className="main-content">
-        <header className="topbar"><a href="#top">通信基础</a><span>零基础 · 可视化 · 可交互</span><a className="outline-link" href="#quiz">去做测验 →</a></header>
+        <header className="topbar">
+          <a href="#top">通信基础</a>
+          <span>零基础 · 可视化 · 可交互</span>
+          <div className="topbar-actions">
+            <div className="font-size-control" role="group" aria-label="调整页面字号">
+              <span className="font-size-caption">字号</span>
+              {fontSizeOptions.map((option) => (
+                <button
+                  key={option.id}
+                  type="button"
+                  aria-label={option.label}
+                  aria-pressed={fontSize === option.id}
+                  title={option.label}
+                  onClick={() => chooseFontSize(option.id)}
+                >
+                  {option.glyph}
+                </button>
+              ))}
+            </div>
+            <a className="outline-link" href="#quiz">去做测验 →</a>
+          </div>
+        </header>
 
         <section className="hero-section">
           <div className="hero-copy"><span className="eyebrow">COMMUNICATION PROTOCOLS · FROM ZERO</span><h1>从一根线开始，<br />看懂设备如何<span>对话</span></h1><p>不要求你懂电路，也不从缩写开始背。我们先把高低电平、时间和一帧数据看清楚，再依次学习 UART、I²C、SPI、CAN、RS-232 与 RS-485。</p><div className="hero-actions"><a className="primary-button" href="#basics">从基础开始</a><button type="button" className="secondary-button" onClick={() => chooseProtocol("i2c")}>直接看 I²C 时序</button></div></div>

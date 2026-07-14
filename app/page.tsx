@@ -4,7 +4,7 @@ import { useEffect, useMemo, useState, type CSSProperties } from "react";
 
 type Point = { t: number; v: number };
 type BusSlice = { start: number; end: number; label: string; tone?: "teal" | "blue" | "amber" | "violet" };
-type WaveMarker = { t: number; label: string };
+type WaveMarker = { t: number; label: string; kind?: "sample" | "shift" };
 type Signal = {
   name: string;
   note: string;
@@ -60,6 +60,36 @@ function clockPoints(start: number, end: number, cycles: number, idle = 1): Poin
     points.push({ t: start + half * i, v: value });
   }
   points.push({ t: end, v: idle }, { t: 100, v: idle });
+  return points;
+}
+
+function spiModeClockPoints(start: number, end: number, cycles: number, cpol: 0 | 1): Point[] {
+  const width = (end - start) / cycles;
+  const activeLevel = cpol === 0 ? 1 : 0;
+  const points: Point[] = [{ t: 0, v: cpol }, { t: start, v: cpol }];
+
+  for (let index = 0; index < cycles; index += 1) {
+    points.push({ t: start + width * (index + 0.25), v: activeLevel });
+    points.push({ t: start + width * (index + 0.75), v: cpol });
+  }
+  points.push({ t: end, v: cpol }, { t: 100, v: cpol });
+  return points;
+}
+
+function spiModeDataPoints(start: number, end: number, bits: number[], cpha: 0 | 1, releaseAt: number, idle = 0): Point[] {
+  const width = (end - start) / bits.length;
+  const points: Point[] = [{ t: 0, v: idle }];
+
+  if (cpha === 0) {
+    // CPHA=0：首位必须在第一采样沿之前准备好，后续位在每个第二边沿更新。
+    points.push({ t: start, v: bits[0] });
+    bits.slice(1).forEach((value, index) => points.push({ t: start + width * (index + 0.75), v: value }));
+  } else {
+    // CPHA=1：第一边沿先推出当前位，第二边沿再采样。
+    bits.forEach((value, index) => points.push({ t: start + width * (index + 0.25), v: value }));
+  }
+
+  points.push({ t: end, v: bits.at(-1) ?? idle }, { t: releaseAt, v: idle }, { t: 100, v: idle });
   return points;
 }
 
@@ -131,6 +161,32 @@ const rs485DataStart = 14;
 const rs485DataEnd = 86;
 const rs485Bits = [0, 1, 0, 1, 0, 1, 0, 1, 0, 1]; // 8N1, data 0x55 LSB first
 const rs485BitWidth = (rs485DataEnd - rs485DataStart) / rs485Bits.length;
+
+type SpiModeId = 0 | 1 | 2 | 3;
+type SpiModeInfo = {
+  id: SpiModeId;
+  cpol: 0 | 1;
+  cpha: 0 | 1;
+  idle: "低" | "高";
+  leading: "上升沿" | "下降沿";
+  trailing: "上升沿" | "下降沿";
+  sample: "上升沿" | "下降沿";
+  shift: "上升沿" | "下降沿";
+  rhythm: string;
+  firstBit: string;
+};
+
+const spiModes: SpiModeInfo[] = [
+  { id: 0, cpol: 0, cpha: 0, idle: "低", leading: "上升沿", trailing: "下降沿", sample: "上升沿", shift: "下降沿", rhythm: "低空闲 · 第一沿采样", firstBit: "CS 有效后先准备 b7，再等第一个上升沿采样。" },
+  { id: 1, cpol: 0, cpha: 1, idle: "低", leading: "上升沿", trailing: "下降沿", sample: "下降沿", shift: "上升沿", rhythm: "低空闲 · 第二沿采样", firstBit: "第一个上升沿推出 b7，随后在下降沿采样。" },
+  { id: 2, cpol: 1, cpha: 0, idle: "高", leading: "下降沿", trailing: "上升沿", sample: "下降沿", shift: "上升沿", rhythm: "高空闲 · 第一沿采样", firstBit: "CS 有效后先准备 b7，再等第一个下降沿采样。" },
+  { id: 3, cpol: 1, cpha: 1, idle: "高", leading: "下降沿", trailing: "上升沿", sample: "上升沿", shift: "下降沿", rhythm: "高空闲 · 第二沿采样", firstBit: "第一个下降沿推出 b7，随后在上升沿采样。" },
+];
+
+const spiLabStart = 12;
+const spiLabEnd = 88;
+const spiLabBits = [1, 0, 1, 0, 0, 1, 1, 0]; // 0xA6, MSB first
+const spiLabBitWidth = (spiLabEnd - spiLabStart) / spiLabBits.length;
 
 const protocols: Protocol[] = [
   {
@@ -272,7 +328,7 @@ const protocols: Protocol[] = [
     fullName: "串行外设接口",
     kicker: "线多一些，换来简单、快速和全双工",
     tagline: "像传送带：片选打开通道，时钟每走一格，双方同时交换一位。",
-    summary: "SPI 通常由主机控制 SCLK 和 CS。每个时钟边沿，MOSI 与 MISO 可以同时移动一位，因此天然适合高速、短距离的板内通信。",
+    summary: "SPI 通常由主机控制 SCLK 和 CS。MOSI 与 MISO 可在同一组时钟中同时交换数据；CPOL 与 CPHA 组合成 Mode 0～3，决定时钟空闲电平以及采样、更新数据所用的边沿。",
     analogy: "主机先把某个从机的门牌 CS 拉低，再摇动时钟。每摇一下，主机和从机都可以把一位数据推到对方。",
     timingBasis: "协议级理想时序 · SPI Mode 0（CPOL=0、CPHA=0）：数据在下降沿更新，在下一上升沿采样。示例严格使用 8 个时钟交换 MOSI 0xA6 与 MISO 0x3C。",
     accent: "#3467c9",
@@ -282,7 +338,7 @@ const protocols: Protocol[] = [
       { label: "基本连线", value: "4 根", help: "SCLK / MOSI / MISO / CS" },
       { label: "常见拓扑", value: "一主多从", help: "通常每个从机一根 CS" },
       { label: "双工", value: "全双工", help: "MOSI 与 MISO 同时传输" },
-      { label: "协议开销", value: "很少", help: "没有统一地址、ACK 或 CRC" },
+      { label: "时钟模式", value: "Mode 0～3", help: "由 CPOL / CPHA 组合" },
     ],
     pins: [
       { name: "SCLK / SCK", role: "主机输出串行时钟", direction: "主 → 从", must: true },
@@ -318,10 +374,11 @@ const protocols: Protocol[] = [
       { label: "CS INACTIVE", bits: "结束", detail: "提交或结束本次事务", tone: "amber", weight: 1.5 },
     ],
     steps: [
-      { title: "主机选择从机", detail: "把目标器件的 CS 置为有效，其他从机的 MISO 应保持高阻。" },
-      { title: "主机产生 SCLK", detail: "CPOL 决定空闲电平，CPHA 决定第几个边沿采样，组合成 Mode 0～3。" },
+      { title: "先装入器件参数", detail: "主机按从设备手册配置 CPOL、CPHA、位序、字长和不超过上限的 SCLK。" },
+      { title: "主机选择从机", detail: "把目标器件的 CS 置为有效，等待满足 CS 建立时间；其他从机的 MISO 应保持高阻。" },
+      { title: "主机产生 SCLK", detail: "CPOL 决定空闲电平，CPHA 决定在第一个还是第二个边沿采样。" },
       { title: "双方同步移位", detail: "MOSI 与 MISO 可同时传输；位序通常可配置，很多芯片默认 MSB first。" },
-      { title: "主机释放 CS", detail: "SPI 自身没有 ACK。是否成功，需要读状态寄存器或由上层机制确认。" },
+      { title: "完整结束后释放 CS", detail: "满足最后边沿到 CS 的保持时间后结束事务。SPI 自身没有 ACK，结果通常靠读回或状态位确认。" },
     ],
     rules: ["主从必须使用相同的 CPOL、CPHA 与位序", "每个从机通常需要独立 CS", "MISO 未被选中时应为高阻", "允许的 SCLK 频率由走线与器件时序决定"],
     pitfalls: ["Mode 0～3 配错，数据会整体错位", "忽略 CS 建立/保持时间", "多个从机同时驱动 MISO", "以为 SPI 自带地址、ACK 或统一命令"],
@@ -553,6 +610,9 @@ const glossary = [
   ["上拉电阻", "在无人拉低时把线路带回高电平，I²C 的 SCL/SDA 必需。"],
   ["终端电阻", "放在高速长线主干末端，用来减小信号反射。"],
   ["高阻态", "输出端像“断开”，不主动驱动高或低，便于多设备共享线路。"],
+  ["CPOL", "SPI 时钟极性：决定 SCLK 在空闲期间保持低电平还是高电平。"],
+  ["CPHA", "SPI 时钟相位：决定在第一个还是第二个 SCLK 边沿采样数据。"],
+  ["dummy byte", "为了继续产生时钟而发送的占位字节；常见于 SPI 读操作。"],
 ];
 
 function levelTop(value: number) {
@@ -585,7 +645,7 @@ function WaveSignal({ signal }: { signal: Signal }) {
           return <span key={`v-${index}`} className="wave-vertical" style={{ left: `${point.t}%`, top: `${Math.min(first, second)}%`, height: `${Math.abs(first - second)}%`, background: signal.color }} />;
         })}
         {signal.markers?.map((marker, index) => (
-          <span key={`${marker.label}-${index}`} className="wave-marker" style={{ left: `${marker.t}%` }} title={`采样：${marker.label}`}>
+          <span key={`${marker.label}-${index}`} className={`wave-marker ${marker.kind ?? "sample"}`} style={{ left: `${marker.t}%` }} title={`${marker.kind === "shift" ? "更新" : "采样"}：${marker.label}`}>
             <i>{marker.label}</i>
           </span>
         ))}
@@ -645,6 +705,199 @@ function TimingDiagram({ protocol }: { protocol: Protocol }) {
       <div className="phase-explanation" aria-live="polite">
         <span className="phase-number">{String(activeStep + 1).padStart(2, "0")}</span>
         <div><strong>{phase.title}</strong><p>{phase.detail}</p></div>
+      </div>
+    </section>
+  );
+}
+
+function SpiModeLab() {
+  const [modeId, setModeId] = useState<SpiModeId>(0);
+  const mode = spiModes.find((item) => item.id === modeId) ?? spiModes[0];
+  const sampleOffset = mode.cpha === 0 ? 0.25 : 0.75;
+  const shiftOffset = mode.cpha === 0 ? 0.75 : 0.25;
+  const signals: Signal[] = [
+    { name: "CS̅", note: "低有效；先选中器件，再开始时钟", points: [{ t: 0, v: 1 }, { t: 7, v: 0 }, { t: 93, v: 1 }, { t: 100, v: 1 }], levels: { high: "未选中", low: "选中" } },
+    { name: "SCLK", note: `Mode ${mode.id}：空闲${mode.idle}，第一边沿是${mode.leading}`, points: spiModeClockPoints(spiLabStart, spiLabEnd, 8, mode.cpol), levels: { high: "H", low: "L" } },
+    { name: "MOSI", note: `发送 0xA6；CPHA=${mode.cpha} 决定首位何时出现`, points: spiModeDataPoints(spiLabStart, spiLabEnd, spiLabBits, mode.cpha, 93, 0), color: "#3467c9", levels: { high: "1", low: "0" } },
+    { name: "采样沿", note: `接收器在${mode.sample}读取稳定的数据`, markers: spiLabBits.map((_, index) => ({ t: spiLabStart + spiLabBitWidth * (index + sampleOffset), label: `b${7 - index}`, kind: "sample" as const })) },
+    { name: "更新沿", note: `发送器通常在${mode.shift}切换到下一位`, markers: spiLabBits.map((_, index) => ({ t: spiLabStart + spiLabBitWidth * (index + shiftOffset), label: "换", kind: "shift" as const })) },
+    { name: "位周期", note: "每个时钟周期采样一位；此处 MSB first", bus: spiLabBits.map((bit, index) => ({
+      start: spiLabStart + spiLabBitWidth * index,
+      end: spiLabStart + spiLabBitWidth * (index + 1),
+      label: `b${7 - index}=${bit}`,
+      tone: index < 4 ? "blue" : "violet",
+    })) },
+  ];
+
+  return (
+    <section className="lesson-block spi-deep-dive" aria-labelledby="spi-modes-title">
+      <div className="section-heading">
+        <span className="section-index">SPI 专题 · 四种时钟模式</span>
+        <h3 id="spi-modes-title">CPOL 决定“时钟停在哪里”，CPHA 决定“第几条边沿读数据”</h3>
+        <p>不要把某个模式死记成某一条绝对边沿。先找到空闲电平，再从 CS 有效后依次判断第一边沿和第二边沿，四种模式就不会混。</p>
+      </div>
+
+      <div className="spi-concept-grid">
+        <article>
+          <span>01 · CPOL / 时钟极性</span>
+          <strong>只回答 SCLK 空闲时是低还是高</strong>
+          <p>CPOL=0 时 SCLK 空闲为低；CPOL=1 时空闲为高。它还间接决定第一边沿是上升还是下降。</p>
+        </article>
+        <article>
+          <span>02 · CPHA / 时钟相位</span>
+          <strong>只回答在第一还是第二边沿采样</strong>
+          <p>CPHA=0 在第一边沿采样，首位必须提前准备；CPHA=1 在第一边沿更新，在第二边沿采样。</p>
+        </article>
+        <article>
+          <span>03 · 领先沿与尾随沿</span>
+          <strong>它们是相对空闲状态定义的</strong>
+          <p>领先沿是 SCLK 第一次离开空闲电平；尾随沿是它回到空闲电平。这样描述比只说上升沿更可靠。</p>
+        </article>
+      </div>
+
+      <div className="spi-mode-picker" role="tablist" aria-label="选择 SPI 时钟模式">
+        {spiModes.map((item) => (
+          <button
+            key={item.id}
+            type="button"
+            role="tab"
+            aria-selected={modeId === item.id}
+            aria-controls="spi-mode-panel"
+            className={modeId === item.id ? "active" : ""}
+            onClick={() => setModeId(item.id)}
+          >
+            <span>MODE</span><strong>{item.id}</strong><small>CPOL {item.cpol} · CPHA {item.cpha}</small>
+          </button>
+        ))}
+      </div>
+
+      <div id="spi-mode-panel" className="spi-mode-panel" role="tabpanel">
+        <div className="spi-mode-summary">
+          <div><span>SCLK 空闲</span><strong>{mode.idle}电平</strong><small>CPOL = {mode.cpol}</small></div>
+          <div><span>第一边沿</span><strong>{mode.leading}</strong><small>leading edge</small></div>
+          <div><span>采样数据</span><strong>{mode.sample}</strong><small>CPHA = {mode.cpha}</small></div>
+          <div><span>更新数据</span><strong>{mode.shift}</strong><small>与采样沿相反</small></div>
+        </div>
+
+        <div className="spi-wave-head">
+          <div><span>当前：SPI Mode {mode.id}</span><strong>{mode.rhythm}</strong></div>
+          <p>蓝色圆点表示接收器读取数据；橙色圆点表示发送器切换下一位。</p>
+        </div>
+        <div className="wave-scroll spi-mode-wave">
+          <div className="wave-stage">
+            <div className="time-ruler"><span>归一化时间 →</span><i>0%</i><i>25%</i><i>50%</i><i>75%</i><i>100%</i></div>
+            {signals.map((signal) => <WaveSignal key={signal.name} signal={signal} />)}
+          </div>
+        </div>
+        <div className="spi-edge-legend" aria-label="边沿图例">
+          <span><i className="sample" />采样沿：此刻读取 MOSI / MISO</span>
+          <span><i className="shift" />更新沿：此刻推出下一位</span>
+          <span><i className="stable" />采样沿前后必须满足建立与保持时间</span>
+        </div>
+
+        <div className="spi-mode-reading">
+          <div>
+            <span className="section-index">四步读懂任意 SPI 时序图</span>
+            <ol>
+              <li><span>1</span><p><strong>先看 CS 未有效时的 SCLK</strong>：低就是 CPOL=0，高就是 CPOL=1。</p></li>
+              <li><span>2</span><p><strong>从 CS 有效后数边沿</strong>：第一次离开空闲值叫第一边沿，下一次回到空闲值叫第二边沿。</p></li>
+              <li><span>3</span><p><strong>看数据在哪条边沿被读取</strong>：第一边沿采样就是 CPHA=0，第二边沿采样就是 CPHA=1。</p></li>
+              <li><span>4</span><p><strong>最后核对位序</strong>：模式只决定边沿，不决定 MSB first、LSB first、字长或命令格式。</p></li>
+            </ol>
+          </div>
+          <aside>
+            <span>本模式第一位</span>
+            <strong>{mode.firstBit}</strong>
+            <p>常见模式号可记为 <b>Mode = 2 × CPOL + CPHA</b>，但配置时仍应以从设备数据手册的时序图为准。</p>
+          </aside>
+        </div>
+      </div>
+
+      <div className="spi-mode-table-wrap">
+        <div><span className="section-index">一张表横向比较</span><h4>四种模式真正不同在哪里</h4></div>
+        <div className="spi-table-scroll">
+          <table>
+            <thead><tr><th>模式</th><th>CPOL</th><th>SCLK 空闲</th><th>CPHA</th><th>第一边沿</th><th>第二边沿</th><th>采样</th><th>更新 / 移位</th></tr></thead>
+            <tbody>
+              {spiModes.map((item) => <tr key={item.id} className={item.id === modeId ? "active" : ""}>
+                <th>Mode {item.id}</th><td>{item.cpol}</td><td>{item.idle}</td><td>{item.cpha}</td><td>{item.leading}</td><td>{item.trailing}</td><td>{item.sample}</td><td>{item.shift}</td>
+              </tr>)}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div className="spi-variant-callout">
+        <div><span className="section-index">名字都叫“模式”，其实不是一回事</span><h4>不要把时钟模式、接线方式和数据线宽度混在一起</h4></div>
+        <div>
+          <article><strong>Mode 0～3</strong><p>只描述 CPOL / CPHA，也就是 SCLK 空闲电平与采样边沿。</p></article>
+          <article><strong>3-wire / 4-wire</strong><p>描述接线。3-wire 常把输入和输出合并成一根双向数据线，不等于 SPI Mode 3。</p></article>
+          <article><strong>Single / Dual / Quad / Octal</strong><p>描述每拍并行传几位，常用于 Flash；它们不是 CPOL / CPHA 的扩展编号。</p></article>
+          <article><strong>独立片选 / Daisy-chain</strong><p>描述多器件拓扑。菊花链需要器件明确支持，并会增加总时钟数和传播延迟。</p></article>
+        </div>
+      </div>
+
+      <div className="spi-transfer-examples">
+        <article>
+          <span>典型写寄存器</span><h4>主机在 MOSI 连续发命令、地址和数据</h4>
+          <div className="spi-flow"><b>CS↓</b><i>→</i><b>写命令</b><i>→</i><b>寄存器地址</b><i>→</i><b>数据</b><i>→</i><b>CS↑</b></div>
+          <p>MISO 同时仍会返回位，但这些位可能没有意义。是否需要命令位、地址位以及一次写几个字节，完全由具体芯片定义。</p>
+        </article>
+        <article>
+          <span>典型读寄存器</span><h4>想接收数据，也必须继续发送以产生时钟</h4>
+          <div className="spi-flow"><b>CS↓</b><i>→</i><b>读命令 / 地址</b><i>→</i><b>Dummy</b><i>⇄</i><b>MISO 数据</b><i>→</i><b>CS↑</b></div>
+          <p>主机常发送 0x00 或 0xFF 作为 dummy byte，目的不是把这个值交给从机，而是制造 SCLK，让从机把响应移出来。需要丢弃几个接收字节要看器件协议。</p>
+        </article>
+      </div>
+
+      <div className="spi-datasheet-area">
+        <div className="spi-datasheet-checklist">
+          <span className="section-index">不能只确认 Mode</span>
+          <h4>接一个新 SPI 芯片，数据手册至少核对这八项</h4>
+          <ol>
+            <li><span>01</span><p><strong>CPOL / CPHA</strong>：主机必须匹配从机支持的模式。</p></li>
+            <li><span>02</span><p><strong>位序与字长</strong>：MSB/LSB first，8、16、24 或其他位数。</p></li>
+            <li><span>03</span><p><strong>SCLK 范围</strong>：最大频率，有些 ADC 还规定最小频率或占空比。</p></li>
+            <li><span>04</span><p><strong>数据建立 / 保持</strong>：采样沿前后，输入数据必须稳定多久。</p></li>
+            <li><span>05</span><p><strong>MISO 输出延迟</strong>：从 SCLK 边沿到从机输出真正有效需要多久。</p></li>
+            <li><span>06</span><p><strong>CS 建立 / 保持 / 高电平间隔</strong>：CS 与首尾时钟、两帧之间的最短间隔。</p></li>
+            <li><span>07</span><p><strong>事务格式</strong>：命令、地址、dummy 周期、读写方向位和 burst 规则。</p></li>
+            <li><span>08</span><p><strong>电气与共享总线</strong>：电压兼容、MISO 何时高阻、是否允许多个 CS 同时有效。</p></li>
+          </ol>
+        </div>
+        <div className="spi-timing-terms">
+          <span className="section-index">手册参数翻译</span>
+          <h4>常见时序缩写在问什么</h4>
+          <p className="spi-terms-note">不同厂商的符号并不完全统一，最终要以该手册 Timing Requirements 表中的文字定义为准。</p>
+          <dl>
+            <div><dt>f<sub>SCLK</sub> / t<sub>SCLK</sub></dt><dd>允许的时钟频率 / 周期</dd></div>
+            <div><dt>t<sub>HIGH</sub> / t<sub>LOW</sub></dt><dd>SCLK 高、低电平最短持续时间</dd></div>
+            <div><dt>t<sub>SU</sub> / t<sub>H</sub></dt><dd>数据相对采样沿的建立 / 保持时间</dd></div>
+            <div><dt>t<sub>DO</sub> / t<sub>V</sub></dt><dd>SCLK 到 MISO 输出有效的延迟</dd></div>
+            <div><dt>t<sub>CSS</sub></dt><dd>CS 有效到第一个时钟边沿的建立时间</dd></div>
+            <div><dt>t<sub>CSH</sub></dt><dd>最后时钟边沿到 CS 释放的保持时间</dd></div>
+            <div><dt>t<sub>CSHI</sub></dt><dd>两次事务之间 CS 必须保持无效的时间</dd></div>
+            <div><dt>t<sub>DIS</sub></dt><dd>CS 释放后 MISO 进入高阻需要的时间</dd></div>
+          </dl>
+        </div>
+      </div>
+
+      <div className="spi-debug-section">
+        <div><span className="section-index">看症状找方向</span><h4>逻辑分析仪上出现这些现象，先检查什么</h4></div>
+        <div className="spi-debug-grid">
+          <article><span>数据整体错一位</span><strong>优先检查 CPHA</strong><p>主机可能在从机更新数据的同一边沿采样。</p></article>
+          <article><span>第一条边沿方向不对</span><strong>优先检查 CPOL</strong><p>先看 CS 拉低前 SCLK 是否停在器件要求的电平。</p></article>
+          <article><span>位值看似完全反序</span><strong>检查 MSB / LSB first</strong><p>时钟模式正确，也不代表发送位序正确。</p></article>
+          <article><span>低速正常，高速出错</span><strong>检查频率与时序裕量</strong><p>核对 tDO、建立保持时间、走线负载、边沿质量和探头接法。</p></article>
+          <article><span>首字节对，后续不对</span><strong>检查 CS 与 dummy 周期</strong><p>自动片选可能在字节间抬高，或器件需要额外等待 / 空时钟。</p></article>
+          <article><span>MISO 电平互相打架</span><strong>检查多从机高阻</strong><p>可能同时选中了两个器件，或某个器件未及时释放 MISO。</p></article>
+        </div>
+      </div>
+
+      <div className="spi-source-note">
+        <strong>为什么必须看具体芯片手册？</strong>
+        <p>SPI 是广泛采用的事实标准，但没有一份统一规范替所有器件规定帧格式和纳秒参数。四模式只解决边沿关系，命令、字长、速度和 CS 行为仍由器件定义。有些 MCU 还使用 CKE、NCPHA 等名称，位值含义可能与 CPHA 写法相反，应根据“在哪条边沿采样”核对，而不是只照抄寄存器值。</p>
+        <div><a href="https://www.analog.com/en/resources/analog-dialogue/articles/2018/08/13/15/31/introduction-to-spi-interface.html" target="_blank" rel="noreferrer">Analog Devices：SPI 入门与四模式 ↗</a><a href="https://www.microchip.com/content/dam/mchp/documents/OTH/ApplicationNotes/ApplicationNotes/Atmel-2585-Setup-and-Use-of-the-SPI_ApplicationNote_AVR151.pdf" target="_blank" rel="noreferrer">Microchip AVR151：SPI 配置与时序 ↗</a></div>
       </div>
     </section>
   );
@@ -821,6 +1074,7 @@ export default function Home() {
           </section>
 
           <TimingDiagram key={protocol.id} protocol={protocol} />
+          {protocol.id === "spi" && <SpiModeLab />}
 
           <section className="lesson-block frame-section">
             <div className="section-heading"><span className="section-index">03 · 拆开一帧</span><h3>{protocol.frameTitle}</h3><p>把鼠标停在字段上可查看它的职责；字段宽度仅用于帮助理解，并非严格时间比例。</p></div>

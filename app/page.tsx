@@ -4,12 +4,15 @@ import { useEffect, useMemo, useState, type CSSProperties } from "react";
 
 type Point = { t: number; v: number };
 type BusSlice = { start: number; end: number; label: string; tone?: "teal" | "blue" | "amber" | "violet" };
+type WaveMarker = { t: number; label: string };
 type Signal = {
   name: string;
   note: string;
   color?: string;
   points?: Point[];
   bus?: BusSlice[];
+  markers?: WaveMarker[];
+  levels?: { high?: string; mid?: string; low?: string };
 };
 type Phase = { label: string; start: number; end: number; title: string; detail: string };
 type Pin = { name: string; role: string; direction: string; must: boolean };
@@ -23,6 +26,7 @@ type Protocol = {
   tagline: string;
   summary: string;
   analogy: string;
+  timingBasis: string;
   accent: string;
   soft: string;
   facts: { label: string; value: string; help: string }[];
@@ -67,6 +71,67 @@ function bitPoints(start: number, end: number, bits: number[], idleBefore = 1, i
   return points;
 }
 
+function drivenBitPoints(start: number, end: number, bits: number[], idleBefore: number, releaseAt: number, releasedLevel: number): Point[] {
+  const width = (end - start) / bits.length;
+  const points: Point[] = [{ t: 0, v: idleBefore }];
+  bits.forEach((value, index) => points.push({ t: start + width * index, v: value }));
+  points.push({ t: end, v: bits.at(-1) ?? releasedLevel }, { t: releaseAt, v: releasedLevel }, { t: 100, v: releasedLevel });
+  return points;
+}
+
+function bitCenterMarkers(start: number, end: number, labels: string[]): WaveMarker[] {
+  const width = (end - start) / labels.length;
+  return labels.map((label, index) => ({ t: start + width * (index + 0.5), label }));
+}
+
+function bitSlices(start: number, end: number, bits: number[], tone: BusSlice["tone"] = "blue"): BusSlice[] {
+  const width = (end - start) / bits.length;
+  return bits.map((bit, index) => ({
+    start: start + width * index,
+    end: start + width * (index + 1),
+    label: String(bit),
+    tone,
+  }));
+}
+
+function i2cSdaPoints(start: number, end: number, bits: number[], startEdge: number, stopEdge: number): Point[] {
+  const width = (end - start) / bits.length;
+  const points: Point[] = [{ t: 0, v: 1 }, { t: startEdge, v: 0 }];
+
+  // 每一位都在 SCL 下降后的低电平区更新，并在随后整个高电平区保持稳定。
+  bits.forEach((value, index) => points.push({ t: start + width * (index + 0.12), v: value }));
+  points.push({ t: end, v: bits.at(-1) ?? 1 }, { t: stopEdge, v: 1 }, { t: 100, v: 1 });
+  return points;
+}
+
+const i2cDataStart = 8;
+const i2cDataEnd = 92;
+const i2cBits = [
+  1, 0, 1, 0, 0, 0, 0, // 7-bit address 0x50, MSB first
+  0,                      // W
+  0,                      // ACK
+  1, 0, 1, 0, 0, 0, 1, 1, // data 0xA3, MSB first
+  0,                      // ACK
+];
+const i2cBitWidth = (i2cDataEnd - i2cDataStart) / i2cBits.length;
+
+const canDataStart = 8;
+const canDataEnd = 92;
+const canIdA = [0, 0, 1, 0, 0, 1, 0, 0, 0, 1, 1]; // Standard ID 0x123
+const canIdB = [0, 0, 1, 0, 0, 1, 0, 1, 0, 1, 1]; // Standard ID 0x12B
+const canBusBits = [0, ...canIdA]; // SOF + winning identifier
+const canBitWidth = (canDataEnd - canDataStart) / canBusBits.length;
+
+const rs232DataStart = 10;
+const rs232DataEnd = 92;
+const rs232Bits = [0, 1, 0, 1, 1, 0, 0, 1, 0, 1]; // 8N1, data 0x4D LSB first
+const rs232BitWidth = (rs232DataEnd - rs232DataStart) / rs232Bits.length;
+
+const rs485DataStart = 14;
+const rs485DataEnd = 86;
+const rs485Bits = [0, 1, 0, 1, 0, 1, 0, 1, 0, 1]; // 8N1, data 0x55 LSB first
+const rs485BitWidth = (rs485DataEnd - rs485DataStart) / rs485Bits.length;
+
 const protocols: Protocol[] = [
   {
     id: "uart",
@@ -77,6 +142,7 @@ const protocols: Protocol[] = [
     tagline: "像两个人提前约好语速，然后轮流按固定格式报数。",
     summary: "UART 定义的是字节怎样被装进一帧、按什么节奏从 TX 发出去。它通常存在于 MCU 内部，输出的是逻辑电平，不等于 RS-232 或 RS-485。",
     analogy: "双方先约好每秒说多少个符号。接收方看到起始位后启动自己的计时器，在每一位的中间采样。",
+    timingBasis: "协议级理想时序 · 8N1 发送 0x55；10 个等宽位单元，采样标记位于每一位中心。真实允许误差由两端时钟精度和 UART 外设规格决定。",
     accent: "#2878d0",
     soft: "#eaf3fd",
     facts: [
@@ -93,12 +159,13 @@ const protocols: Protocol[] = [
       { name: "RTS / CTS", role: "可选硬件流控", direction: "双向控制", must: false },
     ],
     signals: [
-      { name: "TX", note: "发送 0x55，8N1，低位先发", points: bitPoints(12, 92, [0, 1, 0, 1, 0, 1, 0, 1, 0, 1], 1, 1) },
-      { name: "采样", note: "接收器通常在每个位的中部采样", bus: [
+      { name: "TX", note: "发送 0x55：START + D0…D7 + STOP，低位先发", points: bitPoints(12, 92, [0, 1, 0, 1, 0, 1, 0, 1, 0, 1], 1, 1), levels: { high: "1", low: "0" } },
+      { name: "帧字段", note: "字段边界与上方 10 个等宽位严格对齐", bus: [
         { start: 12, end: 20, label: "START", tone: "amber" },
         { start: 20, end: 84, label: "0x55 · LSB first", tone: "blue" },
         { start: 84, end: 92, label: "STOP", tone: "teal" },
       ] },
+      { name: "采样点", note: "理想采样位置：每个位单元的中心", markers: bitCenterMarkers(12, 92, ["S", "D0", "D1", "D2", "D3", "D4", "D5", "D6", "D7", "STOP"]) },
     ],
     phases: [
       { label: "空闲", start: 0, end: 12, title: "线路空闲时通常保持高电平", detail: "接收器持续观察 RX。长时间的高电平表示当前没有新帧。" },
@@ -134,6 +201,7 @@ const protocols: Protocol[] = [
     tagline: "像一间教室：老师控制节奏，先点名，再问答。",
     summary: "I²C 使用 SCL 和 SDA 两根开漏线。主机产生时钟并发送地址，被选中的从机用 ACK 回应。线上的高电平来自上拉电阻，而不是设备主动推高。",
     analogy: "主机先发 START 让全班注意，再念 7 位地址和读写方向。只有被点到的从机在第 9 个时钟把 SDA 拉低表示“收到”。",
+    timingBasis: "协议级严格示例 · 向 7 位地址 0x50 写入 0xA3：7 位地址 + W + ACK + 8 位数据 + ACK，共 18 个 SCL 脉冲。SDA 只在 SCL 低电平区更新，START/STOP 除外。",
     accent: "#0e8c87",
     soft: "#e5f6f3",
     facts: [
@@ -150,24 +218,30 @@ const protocols: Protocol[] = [
       { name: "GND", role: "共同电压参考", direction: "参考", must: true },
     ],
     signals: [
-      { name: "SCL", note: "每个字节后还有第 9 个 ACK 时钟", points: clockPoints(10, 92, 12, 1) },
-      { name: "SDA", note: "SCL 高时保持稳定；START/STOP 除外", points: bitPoints(7, 94, [0,1,0,1,0,0,0,0,0,1,0,1,1,0,0,0], 1, 1), color: "#0e8c87" },
-      { name: "解码", note: "示例：向 7 位地址 0x50 写入数据", bus: [
-        { start: 0, end: 9, label: "START", tone: "amber" },
-        { start: 9, end: 45, label: "ADDR 0x50", tone: "blue" },
-        { start: 45, end: 52, label: "W", tone: "violet" },
-        { start: 52, end: 59, label: "ACK", tone: "teal" },
-        { start: 59, end: 87, label: "DATA 0xA3", tone: "blue" },
-        { start: 87, end: 94, label: "ACK", tone: "teal" },
-        { start: 94, end: 100, label: "STOP", tone: "amber" },
+      { name: "SCL", note: "两组 8+1：地址字节后 ACK，数据字节后 ACK", points: clockPoints(i2cDataStart, i2cDataEnd, 18, 1), levels: { high: "H", low: "L" } },
+      { name: "SDA", note: "高电平期稳定；每位在 SCL 下降后的低电平期更新", points: i2cSdaPoints(i2cDataStart, i2cDataEnd, i2cBits, 4, 96), color: "#0e8c87", levels: { high: "1", low: "0" } },
+      { name: "位值", note: "10100000｜ACK 0｜10100011｜ACK 0", bus: i2cBits.map((bit, index) => ({
+        start: i2cDataStart + i2cBitWidth * index,
+        end: i2cDataStart + i2cBitWidth * (index + 1),
+        label: String(bit),
+        tone: index < 7 || (index >= 9 && index < 17) ? "blue" : index === 7 ? "violet" : "teal",
+      })) },
+      { name: "解码", note: "所有字段边界都与上方 SCL 位单元严格对齐", bus: [
+        { start: 0, end: i2cDataStart, label: "START", tone: "amber" },
+        { start: i2cDataStart, end: i2cDataStart + i2cBitWidth * 7, label: "ADDR 0x50", tone: "blue" },
+        { start: i2cDataStart + i2cBitWidth * 7, end: i2cDataStart + i2cBitWidth * 8, label: "W", tone: "violet" },
+        { start: i2cDataStart + i2cBitWidth * 8, end: i2cDataStart + i2cBitWidth * 9, label: "ACK", tone: "teal" },
+        { start: i2cDataStart + i2cBitWidth * 9, end: i2cDataStart + i2cBitWidth * 17, label: "DATA 0xA3", tone: "blue" },
+        { start: i2cDataStart + i2cBitWidth * 17, end: i2cDataEnd, label: "ACK", tone: "teal" },
+        { start: i2cDataEnd, end: 100, label: "STOP", tone: "amber" },
       ] },
     ],
     phases: [
-      { label: "START", start: 0, end: 9, title: "SCL 为高时，SDA 从高变低", detail: "这是 I²C 唯一允许 SDA 在 SCL 高电平期间变化的特殊条件之一；所有从机都会开始监听。" },
-      { label: "地址 + R/W", start: 9, end: 52, title: "先发 7 位地址，再发 1 位方向", detail: "R/W=0 表示主机写，R/W=1 表示主机读。地址和数据均从最高位开始。" },
-      { label: "ACK", start: 52, end: 59, title: "第 9 个时钟由接收方回答", detail: "发送方释放 SDA，接收方拉低表示 ACK；保持高电平则是 NACK。" },
-      { label: "数据", start: 59, end: 94, title: "每 8 位数据后都跟一个 ACK/NACK", detail: "写操作由从机 ACK；读操作通常由主机 ACK，最后一个字节后主机用 NACK 表示不再读取。" },
-      { label: "STOP", start: 94, end: 100, title: "SCL 为高时，SDA 从低变高", detail: "总线被释放。若主机不想释放总线，可发 Repeated START 直接开始下一段操作。" },
+      { label: "START", start: 0, end: i2cDataStart, title: "SCL 为高时，SDA 从高变低", detail: "图中 START 边沿位于 4% 处；随后 SCL 拉低，主机才准备第一个地址位。所有从机从这里开始监听。" },
+      { label: "地址 + R/W", start: i2cDataStart, end: i2cDataStart + i2cBitWidth * 8, title: "7 位地址 1010000，再发送 W=0", detail: "0x50 按 MSB first 发出；拼接写方向位后，线上第一个字节是 1010 0000，也就是 0xA0。" },
+      { label: "地址 ACK", start: i2cDataStart + i2cBitWidth * 8, end: i2cDataStart + i2cBitWidth * 9, title: "第 9 个时钟由从机拉低 SDA", detail: "主机在 ACK 位释放 SDA；被寻址从机在 SCL 高电平阶段保持低电平，表示确认。" },
+      { label: "数据 + ACK", start: i2cDataStart + i2cBitWidth * 9, end: i2cDataEnd, title: "数据 0xA3 占 8 拍，随后再用 1 拍确认", detail: "数据按 1010 0011 发送，最后一拍 ACK=0。到这里总计正好经过 18 个完整 SCL 脉冲。" },
+      { label: "STOP", start: i2cDataEnd, end: 100, title: "SCL 保持高时，SDA 从低变高", detail: "图中 SDA 在 96% 处上升形成 STOP；在此之前最后一个 ACK 位已经完整结束。" },
     ],
     frameTitle: "一次典型的 7 位地址写操作",
     frame: [
@@ -200,6 +274,7 @@ const protocols: Protocol[] = [
     tagline: "像传送带：片选打开通道，时钟每走一格，双方同时交换一位。",
     summary: "SPI 通常由主机控制 SCLK 和 CS。每个时钟边沿，MOSI 与 MISO 可以同时移动一位，因此天然适合高速、短距离的板内通信。",
     analogy: "主机先把某个从机的门牌 CS 拉低，再摇动时钟。每摇一下，主机和从机都可以把一位数据推到对方。",
+    timingBasis: "协议级理想时序 · SPI Mode 0（CPOL=0、CPHA=0）：数据在下降沿更新，在下一上升沿采样。示例严格使用 8 个时钟交换 MOSI 0xA6 与 MISO 0x3C。",
     accent: "#3467c9",
     soft: "#edf2fd",
     facts: [
@@ -217,13 +292,15 @@ const protocols: Protocol[] = [
     ],
     signals: [
       { name: "CS̅", note: "低电平期间从机被选中", points: [{t:0,v:1},{t:7,v:0},{t:93,v:1},{t:100,v:1}] },
-      { name: "SCLK", note: "示例为 Mode 0：空闲低、上升沿采样", points: clockPoints(12, 88, 8, 0) },
-      { name: "MOSI", note: "主机发送 0xA6", points: bitPoints(10, 90, [1,0,1,0,0,1,1,0], 0, 0), color: "#3467c9" },
-      { name: "MISO", note: "从机同时返回 0x3C", points: bitPoints(10, 90, [0,0,1,1,1,1,0,0], 0, 0), color: "#7a5bd8" },
+      { name: "SCLK", note: "Mode 0：空闲为低；每格中心的上升沿采样", points: clockPoints(12, 88, 8, 0), levels: { high: "H", low: "L" } },
+      { name: "MOSI", note: "0xA6 = 1010 0110，MSB first；在下降沿更新", points: bitPoints(12, 88, [1,0,1,0,0,1,1,0], 0, 0), color: "#3467c9", levels: { high: "1", low: "0" } },
+      { name: "MISO", note: "0x3C = 0011 1100，MSB first；在下降沿更新", points: bitPoints(12, 88, [0,0,1,1,1,1,0,0], 0, 0), color: "#7a5bd8", levels: { high: "1", low: "0" } },
+      { name: "采样沿", note: "8 个标记分别落在 8 个 SCLK 上升沿", markers: bitCenterMarkers(12, 88, ["b7", "b6", "b5", "b4", "b3", "b2", "b1", "b0"]) },
       { name: "解码", note: "同一组 8 个时钟同时完成收与发", bus: [
         { start: 7, end: 12, label: "选中", tone: "amber" },
         { start: 12, end: 88, label: "MOSI 0xA6 ⇄ MISO 0x3C", tone: "blue" },
-        { start: 88, end: 95, label: "释放", tone: "teal" },
+        { start: 88, end: 93, label: "保持", tone: "amber" },
+        { start: 93, end: 100, label: "释放", tone: "teal" },
       ] },
     ],
     phases: [
@@ -261,6 +338,7 @@ const protocols: Protocol[] = [
     tagline: "像多人无线电：大家都能发言，编号更重要的消息先说，而且不会把消息撞坏。",
     summary: "CAN 是面向消息的多主总线。节点广播带标识符的帧，标识符既表示内容也参与优先级仲裁。物理层使用 CAN_H/CAN_L 差分信号，抗干扰能力强。",
     analogy: "多个节点可以同时开口。发送隐性位的节点若听到总线上是显性位，就主动退出；获胜者继续发送，因此仲裁阶段不会破坏最终消息。",
+    timingBasis: "协议级严格仲裁片段 · 节点 A 发送标准 ID 0x123，节点 B 发送 0x12B。两者在第一个不同 ID 位相遇：A 发显性 0，B 发隐性 1；总线读回 0，因此 B 立即退出。下方完整帧另作结构说明。",
     accent: "#147f76",
     soft: "#e8f6f3",
     facts: [
@@ -277,23 +355,26 @@ const protocols: Protocol[] = [
       { name: "120 Ω 终端", role: "主干两端吸收反射", direction: "电气条件", must: true },
     ],
     signals: [
-      { name: "CAN_H", note: "高速 CAN 典型：显性时升高，隐性时约在中点", points: bitPoints(7, 93, [0.5,1,0.5,1,1,0.5,1,0.5,0.5,1,0.5], 0.5, 0.5), color: "#147f76" },
-      { name: "CAN_L", note: "与 CAN_H 反向形成差分", points: bitPoints(7, 93, [0.5,0,0.5,0,0,0.5,0,0.5,0.5,0,0.5], 0.5, 0.5), color: "#2878d0" },
-      { name: "总线位", note: "显性 0 会覆盖隐性 1", bus: [
-        { start: 0, end: 8, label: "SOF", tone: "amber" },
-        { start: 8, end: 42, label: "ID / 仲裁", tone: "violet" },
-        { start: 42, end: 69, label: "DATA", tone: "blue" },
-        { start: 69, end: 86, label: "CRC", tone: "teal" },
-        { start: 86, end: 94, label: "ACK", tone: "amber" },
-        { start: 94, end: 100, label: "EOF", tone: "teal" },
+      { name: "节点 A", note: "SOF + 标准 ID 0x123：0 00100100011", points: bitPoints(canDataStart, canDataEnd, canBusBits, 1, 1), color: "#147f76", levels: { high: "1隐性", low: "0显性" } },
+      { name: "节点 B", note: "SOF + ID 0x12B；输掉仲裁后停止驱动（保持隐性）", points: bitPoints(canDataStart, canDataEnd, [0, ...canIdB.slice(0, 8), 1, 1, 1], 1, 1), color: "#7a5bd8", levels: { high: "1隐性", low: "0显性" } },
+      { name: "总线逻辑", note: "线与：任何节点发送显性 0，总线结果就是 0", points: bitPoints(canDataStart, canDataEnd, canBusBits, 1, 1), levels: { high: "1隐性", low: "0显性" } },
+      { name: "CAN_H", note: "高速 CAN 典型值：显性约 3.5 V，隐性约 2.5 V", points: bitPoints(canDataStart, canDataEnd, canBusBits.map((bit) => bit === 0 ? 1 : 0.5), 0.5, 0.5), color: "#147f76", levels: { high: "≈3.5V", mid: "≈2.5V" } },
+      { name: "CAN_L", note: "高速 CAN 典型值：显性约 1.5 V，隐性约 2.5 V", points: bitPoints(canDataStart, canDataEnd, canBusBits.map((bit) => bit === 0 ? 0 : 0.5), 0.5, 0.5), color: "#2878d0", levels: { mid: "≈2.5V", low: "≈1.5V" } },
+      { name: "位值", note: "SOF 后紧跟获胜节点的 11 位标准标识符", bus: bitSlices(canDataStart, canDataEnd, canBusBits, "blue") },
+      { name: "仲裁点", note: "节点 B 发送 1 却读回 0 的准确位单元", markers: [{ t: canDataStart + canBitWidth * 8.5, label: "B 退出" }] },
+      { name: "字段", note: "本图只精确展开 SOF 和仲裁字段，不伪装成完整数据帧", bus: [
+        { start: 0, end: canDataStart, label: "空闲", tone: "teal" },
+        { start: canDataStart, end: canDataStart + canBitWidth, label: "SOF", tone: "amber" },
+        { start: canDataStart + canBitWidth, end: canDataEnd, label: "ID 0x123（11 bit）", tone: "violet" },
+        { start: canDataEnd, end: 100, label: "继续帧", tone: "blue" },
       ] },
     ],
     phases: [
-      { label: "SOF", start: 0, end: 8, title: "一个显性位宣告帧开始", detail: "总线空闲为隐性。SOF 让所有节点开始同步接收。" },
-      { label: "仲裁", start: 8, end: 42, title: "标识符同时承担优先级", detail: "显性 0 覆盖隐性 1。发送 1 却读到 0 的节点停止发送，较小 ID 获胜。" },
-      { label: "数据", start: 42, end: 69, title: "经典 CAN 每帧最多 8 字节", detail: "CAN FD 可携带最多 64 字节，并可在数据阶段使用更高比特率。" },
-      { label: "校验", start: 69, end: 86, title: "CRC 与位填充帮助发现错误", detail: "连续出现 5 个相同位后会插入一个相反的填充位；接收端自动移除。" },
-      { label: "ACK / EOF", start: 86, end: 100, title: "任何正确接收的节点都可写入 ACK", detail: "ACK 只说明至少一个节点正确接收，不代表具体应用已经处理。之后 7 个隐性位结束帧。" },
+      { label: "空闲与 SOF", start: 0, end: canDataStart + canBitWidth, title: "隐性空闲后，一个显性 0 宣告帧开始", detail: "两个节点几乎同时发送 SOF，并从同一个位边界开始逐位监听总线。" },
+      { label: "共同前缀", start: canDataStart + canBitWidth, end: canDataStart + canBitWidth * 8, title: "两个 ID 的前 7 位完全相同", detail: "0x123 与 0x12B 都先发送 0010010，因此两节点此时看到的回读值都与自己发送值一致。" },
+      { label: "仲裁判定", start: canDataStart + canBitWidth * 8, end: canDataStart + canBitWidth * 9, title: "A 的显性 0 覆盖 B 的隐性 1", detail: "B 在发送 1 时读到 0，确认自己没有最高优先级，于这一位结束后立即停止驱动；A 不受破坏地继续发送。" },
+      { label: "A 继续", start: canDataStart + canBitWidth * 9, end: canDataEnd, title: "总线继续呈现获胜 ID 0x123", detail: "下方 CAN_H/CAN_L 与总线逻辑逐位对应：显性时两线分开，隐性时两线回到约 2.5 V。" },
+      { label: "继续完整帧", start: canDataEnd, end: 100, title: "仲裁字段之后还有控制、数据、CRC、ACK 与 EOF", detail: "为保持每个位可读，本图到 11 位标识符结束；完整帧结构在下一节展示，不能把压缩字段误当成逐位波形。" },
     ],
     frameTitle: "经典 CAN 数据帧的逻辑组成（简化）",
     frame: [
@@ -326,6 +407,7 @@ const protocols: Protocol[] = [
     tagline: "UART 负责句子格式，RS-232 像扩音器和线缆标准。",
     summary: "RS-232 主要规定单端电压、信号方向和连接方式。它经常承载 UART 帧，但需要专用收发器把 MCU 的 3.3 V/5 V 逻辑电平转换成正负电压。",
     analogy: "UART 把字节排成句子；RS-232 收发器把这句话翻译成适合在线缆上传输的“更大、而且极性相反”的电压。",
+    timingBasis: "逐位严格映射示例 · 同一个 8N1 字节 0x4D 同时画出 MCU UART 侧和 RS-232 线缆侧。两行字段边界完全一致，线缆侧只做电平放大与极性反相；纵向电压幅度为典型含义而非精密比例。",
     accent: "#5269b2",
     soft: "#eef0f9",
     facts: [
@@ -342,20 +424,23 @@ const protocols: Protocol[] = [
       { name: "RTS/CTS 等", role: "可选流控和调制解调控制", direction: "控制", must: false },
     ],
     signals: [
-      { name: "UART", note: "MCU 侧逻辑：高=1，低=0", points: bitPoints(10, 92, [0,1,0,1,1,0,0,1,0,1], 1, 1), color: "#2878d0" },
-      { name: "RS-232", note: "线缆侧极性反相：负电压=1，正电压=0", points: bitPoints(10, 92, [1,0,1,0,0,1,1,0,1,0], 0, 0), color: "#5269b2" },
-      { name: "含义", note: "收发器只改变电气表示，不改变位顺序", bus: [
-        { start: 0, end: 10, label: "MARK / 空闲", tone: "teal" },
-        { start: 10, end: 20, label: "START", tone: "amber" },
-        { start: 20, end: 84, label: "UART DATA", tone: "blue" },
-        { start: 84, end: 100, label: "STOP", tone: "teal" },
+      { name: "UART", note: "MCU 侧：0/3.3 V 逻辑，发送 0x4D（LSB first）", points: bitPoints(rs232DataStart, rs232DataEnd, rs232Bits, 1, 1), color: "#2878d0", levels: { high: "1 / 3.3V", low: "0 / 0V" } },
+      { name: "RS-232", note: "线缆侧：逻辑 1 为负电压，逻辑 0 为正电压", points: bitPoints(rs232DataStart, rs232DataEnd, rs232Bits.map((bit) => 1 - bit), 0, 0), color: "#5269b2", levels: { high: "0 / +V", low: "1 / −V" } },
+      { name: "采样点", note: "位中心与 UART 完全相同，极性变化不改变波特率", markers: bitCenterMarkers(rs232DataStart, rs232DataEnd, ["S", "D0", "D1", "D2", "D3", "D4", "D5", "D6", "D7", "STOP"]) },
+      { name: "含义", note: "START、8 个数据位和 STOP 都使用同一组位边界", bus: [
+        { start: 0, end: rs232DataStart, label: "MARK / 空闲", tone: "teal" },
+        { start: rs232DataStart, end: rs232DataStart + rs232BitWidth, label: "START", tone: "amber" },
+        { start: rs232DataStart + rs232BitWidth, end: rs232DataStart + rs232BitWidth * 9, label: "DATA 0x4D", tone: "blue" },
+        { start: rs232DataStart + rs232BitWidth * 9, end: rs232DataEnd, label: "STOP", tone: "teal" },
+        { start: rs232DataEnd, end: 100, label: "MARK", tone: "teal" },
       ] },
     ],
     phases: [
-      { label: "转换前", start: 0, end: 10, title: "MCU 引脚不能直接连接真正的 RS-232", detail: "MCU UART 通常是 0～3.3 V 或 0～5 V；RS-232 使用正负电压，直接连接可能无法识别甚至损坏引脚。" },
-      { label: "起始位", start: 10, end: 20, title: "逻辑 0 在线缆上表现为正电压", detail: "这与 MCU 逻辑侧的“低电平=0”相反，因此波形看上去被上下翻转。" },
-      { label: "数据", start: 20, end: 84, title: "帧格式仍通常来自 UART", detail: "波特率、8N1、位序等仍由 UART 或上层协议决定，RS-232 本身不规定消息字段。" },
-      { label: "停止位", start: 84, end: 100, title: "逻辑 1 对应负电压，也叫 MARK", detail: "常见 DB9 接口还可能带 RTS、CTS、DTR、DSR 等流控或状态线。" },
+      { label: "MARK 空闲", start: 0, end: rs232DataStart, title: "空闲逻辑 1 在线缆侧表现为负电压", detail: "MCU UART 侧保持高电平；经过收发器后，RS-232 TXD 处于负电压 MARK 状态。MCU 引脚不能直接连接 RS-232。" },
+      { label: "起始位", start: rs232DataStart, end: rs232DataStart + rs232BitWidth, title: "一个完整位宽的逻辑 0 开始帧", detail: "UART 侧拉低，RS-232 侧同步翻到正电压。上下两条波形在同一时刻改变，只是极性相反。" },
+      { label: "8 个数据位", start: rs232DataStart + rs232BitWidth, end: rs232DataStart + rs232BitWidth * 9, title: "0x4D 按 D0 到 D7 依次传输", detail: "线上逻辑顺序为 1、0、1、1、0、0、1、0；收发器不会改变顺序或位宽。" },
+      { label: "停止位", start: rs232DataStart + rs232BitWidth * 9, end: rs232DataEnd, title: "逻辑 1 维持一个完整位宽", detail: "UART 侧为高，RS-232 侧为负电压。若此处不能正确回到 MARK，接收端会报告帧错误。" },
+      { label: "回到空闲", start: rs232DataEnd, end: 100, title: "停止位之后继续保持 MARK", detail: "下一帧到来前线路可无限期保持空闲；RTS、CTS 等控制线属于额外信号，不改变这条数据位流。" },
     ],
     frameTitle: "从 MCU 到线缆：两层不要混在一起",
     frame: [
@@ -385,6 +470,7 @@ const protocols: Protocol[] = [
     tagline: "两根线一正一反地传递差值，噪声同时落在两根线上时会被抵消。",
     summary: "RS-485 规定差分驱动和接收特性，可构成多点总线。最常见是两线半双工：多个节点共享一对 A/B 线，发送前必须打开驱动，发送后及时释放。",
     analogy: "接收器不关心两根线各自有多高，而看它们谁比谁高。外界噪声若同时抬高两根线，差值变化较小。",
+    timingBasis: "逐位严格映射示例 · DE 包住一个完整 UART 8N1 字节 0x55；START、D0…D7、STOP 与 A/B 差分变化共用同一时间轴。DE 建立/保持区仅表示先后关系，具体时间必须查收发器手册。",
     accent: "#148b74",
     soft: "#e9f7f2",
     facts: [
@@ -401,23 +487,27 @@ const protocols: Protocol[] = [
       { name: "GND / COM", role: "限制节点间共模电压", direction: "参考", must: false },
     ],
     signals: [
-      { name: "DE", note: "发送前使能，最后一位真正发完后再关闭", points: [{t:0,v:0},{t:8,v:1},{t:91,v:0},{t:100,v:0}], color: "#d48724" },
-      { name: "A", note: "示意差分线之一；A/B 极性命名存在厂商差异", points: bitPoints(13, 88, [1,0,1,1,0,0,1,0,1], 0.5, 0.5), color: "#148b74" },
-      { name: "B", note: "与 A 反向变化", points: bitPoints(13, 88, [0,1,0,0,1,1,0,1,0], 0.5, 0.5), color: "#2878d0" },
-      { name: "总线状态", note: "帧内容可能来自 UART + Modbus RTU 等上层", bus: [
+      { name: "DE", note: "先使能，再发送；完整 STOP 离开后再关闭", points: [{t:0,v:0},{t:8,v:1},{t:92,v:0},{t:100,v:0}], color: "#d48724", levels: { high: "使能", low: "高阻" } },
+      { name: "DI / UART", note: "收发器输入：0x55，8N1，LSB first", points: bitPoints(rs485DataStart, rs485DataEnd, rs485Bits, 1, 1), color: "#6e7f82", levels: { high: "1", low: "0" } },
+      { name: "A", note: "本图采用 A>B 表示逻辑 1；厂商命名仍须查手册", points: drivenBitPoints(rs485DataStart, rs485DataEnd, rs485Bits, 0.5, 92, 0.5), color: "#148b74", levels: { high: "A 高", mid: "释放", low: "A 低" } },
+      { name: "B", note: "与 A 反向：A−B 的正负决定接收逻辑", points: drivenBitPoints(rs485DataStart, rs485DataEnd, rs485Bits.map((bit) => 1 - bit), 0.5, 92, 0.5), color: "#2878d0", levels: { high: "B 高", mid: "释放", low: "B 低" } },
+      { name: "采样点", note: "10 个等宽位单元的中心", markers: bitCenterMarkers(rs485DataStart, rs485DataEnd, ["S", "D0", "D1", "D2", "D3", "D4", "D5", "D6", "D7", "STOP"]) },
+      { name: "总线状态", note: "字段来自 UART；RS-485 本身不定义帧结构", bus: [
         { start: 0, end: 8, label: "空闲", tone: "teal" },
-        { start: 8, end: 14, label: "DE 建立", tone: "amber" },
-        { start: 14, end: 87, label: "UART / 上层帧", tone: "blue" },
-        { start: 87, end: 93, label: "释放", tone: "amber" },
-        { start: 93, end: 100, label: "静默", tone: "teal" },
+        { start: 8, end: rs485DataStart, label: "DE 建立", tone: "amber" },
+        { start: rs485DataStart, end: rs485DataStart + rs485BitWidth, label: "START", tone: "amber" },
+        { start: rs485DataStart + rs485BitWidth, end: rs485DataStart + rs485BitWidth * 9, label: "DATA 0x55", tone: "blue" },
+        { start: rs485DataStart + rs485BitWidth * 9, end: rs485DataEnd, label: "STOP", tone: "teal" },
+        { start: rs485DataEnd, end: 92, label: "DE 保持", tone: "amber" },
+        { start: 92, end: 100, label: "高阻 / 静默", tone: "teal" },
       ] },
     ],
     phases: [
       { label: "空闲偏置", start: 0, end: 8, title: "没人发送时，总线也需要稳定状态", detail: "偏置电阻或带 fail-safe 的接收器避免空闲总线漂浮。偏置只应由合适的位置提供。" },
-      { label: "使能驱动", start: 8, end: 14, title: "半双工发送前先打开 DE", detail: "要给收发器留出使能建立时间。多节点系统必须保证同一时刻只有允许的节点驱动总线。" },
-      { label: "差分传输", start: 14, end: 87, title: "接收器判断 A 与 B 的电压差", detail: "RS-485 只定义电气层；线上可以跑 Modbus RTU、DMX512 或自定义 UART 帧。" },
-      { label: "释放总线", start: 87, end: 93, title: "最后一个停止位发完后再关闭 DE", detail: "太早会截断最后一位，太晚会占住总线，挡住从机应答。需要等待发送移位寄存器真正为空。" },
-      { label: "静默间隔", start: 93, end: 100, title: "上层协议可能要求帧间空闲", detail: "例如 Modbus RTU 用字符时间间隔划分帧，但这是 Modbus 的规则，不是 RS-485 自身的规则。" },
+      { label: "使能驱动", start: 8, end: rs485DataStart, title: "半双工发送前先打开 DE", detail: "图中先留出一段 DE 建立区，再开始 START。多节点系统必须保证此时只有获准节点驱动总线。" },
+      { label: "完整 8N1", start: rs485DataStart, end: rs485DataEnd, title: "A/B 与 UART 的 10 个位单元逐位对齐", detail: "START=0，数据 0x55 按 1、0、1、0、1、0、1、0 发送，STOP=1；本图采用 A>B 表示逻辑 1。" },
+      { label: "发送完成", start: rs485DataEnd, end: 92, title: "先让整个 STOP 位发送完，再关闭 DE", detail: "不能只等待发送数据寄存器空；要等待移位寄存器也为空。黄色区表示收发器所需保持时间，数值以芯片手册为准。" },
+      { label: "释放与静默", start: 92, end: 100, title: "驱动器进入高阻，总线交还其他节点", detail: "上层协议可能继续要求帧间静默，例如 Modbus RTU 的字符间隔；那不是 RS-485 电气标准自身的帧规则。" },
     ],
     frameTitle: "RS-485 负责“怎么传电压”，上层协议负责“说什么”",
     frame: [
@@ -472,6 +562,12 @@ function levelTop(value: number) {
 }
 
 function WaveSignal({ signal }: { signal: Signal }) {
+  const levelEntries = signal.levels ? [
+    ["high", signal.levels.high],
+    ["mid", signal.levels.mid],
+    ["low", signal.levels.low],
+  ].filter((entry): entry is [string, string] => Boolean(entry[1])) : [];
+
   return (
     <div className="wave-row">
       <div className="wave-label"><strong>{signal.name}</strong><span>{signal.note}</span></div>
@@ -488,11 +584,17 @@ function WaveSignal({ signal }: { signal: Signal }) {
           const second = levelTop(point.v);
           return <span key={`v-${index}`} className="wave-vertical" style={{ left: `${point.t}%`, top: `${Math.min(first, second)}%`, height: `${Math.abs(first - second)}%`, background: signal.color }} />;
         })}
+        {signal.markers?.map((marker, index) => (
+          <span key={`${marker.label}-${index}`} className="wave-marker" style={{ left: `${marker.t}%` }} title={`采样：${marker.label}`}>
+            <i>{marker.label}</i>
+          </span>
+        ))}
         {signal.bus?.map((slice, index) => (
-          <span key={`${slice.label}-${index}`} className={`bus-slice tone-${slice.tone ?? "blue"}`} style={{ left: `${slice.start}%`, width: `${slice.end - slice.start}%` }}>
+          <span key={`${slice.label}-${index}`} className={`bus-slice tone-${slice.tone ?? "blue"}`} style={{ left: `${slice.start}%`, width: `${slice.end - slice.start}%` }} title={slice.label}>
             {slice.label}
           </span>
         ))}
+        {levelEntries.map(([position, label]) => <span key={position} className={`wave-level-label ${position}`}>{label}</span>)}
       </div>
     </div>
   );
@@ -502,11 +604,6 @@ function TimingDiagram({ protocol }: { protocol: Protocol }) {
   const [activeStep, setActiveStep] = useState(0);
   const [playing, setPlaying] = useState(false);
   const phase = protocol.phases[activeStep];
-
-  useEffect(() => {
-    setActiveStep(0);
-    setPlaying(false);
-  }, [protocol.id]);
 
   useEffect(() => {
     if (!playing) return;
@@ -522,7 +619,8 @@ function TimingDiagram({ protocol }: { protocol: Protocol }) {
         <div>
           <span className="section-index">02 · 可视化时序</span>
           <h3 id={`${protocol.id}-timing-title`}>沿着时间轴，一步一步看</h3>
-          <p>点击阶段名称，图中会高亮对应区间。波形从左向右表示时间推进。</p>
+          <p>{protocol.timingBasis}</p>
+          <div className="timing-scope"><strong>读图范围</strong><span>横向事件与位边界按本例严格对齐；纵向高度用于区分逻辑或典型状态，不替代具体器件的电压与纳秒参数。</span></div>
         </div>
         <div className="player-controls" aria-label="时序播放控制">
           <button type="button" onClick={() => setActiveStep((activeStep - 1 + protocol.phases.length) % protocol.phases.length)} aria-label="上一步">←</button>
@@ -539,7 +637,7 @@ function TimingDiagram({ protocol }: { protocol: Protocol }) {
       </div>
       <div className="wave-scroll">
         <div className="wave-stage" style={{ "--protocol-accent": protocol.accent } as CSSProperties}>
-          <div className="time-ruler"><span>时间 →</span><i>0</i><i>25%</i><i>50%</i><i>75%</i><i>100%</i></div>
+          <div className="time-ruler"><span>归一化时间 →</span><i>0%</i><i>25%</i><i>50%</i><i>75%</i><i>100%</i></div>
           <div className="wave-overlay" aria-hidden="true"><span style={{ left: `${phase.start}%`, width: `${phase.end - phase.start}%` }} /></div>
           {protocol.signals.map((signal) => <WaveSignal key={signal.name} signal={signal} />)}
         </div>
@@ -615,15 +713,22 @@ export default function Home() {
   const protocol = useMemo(() => protocols.find((item) => item.id === activeId) ?? protocols[1], [activeId]);
 
   useEffect(() => {
+    let savedVisited: string[] | null = null;
     const saved = window.localStorage.getItem("signal-school-visited");
     if (saved) {
-      try { setVisited(JSON.parse(saved)); } catch { /* ignore invalid local data */ }
+      try {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed) && parsed.every((item) => typeof item === "string")) savedVisited = parsed;
+      } catch { /* ignore invalid local data */ }
     }
 
     const savedFontSize = window.localStorage.getItem("signal-school-font-size");
-    if (fontSizeOptions.some((option) => option.id === savedFontSize)) {
-      setFontSize(savedFontSize as FontSizeMode);
-    }
+    const savedMode = fontSizeOptions.some((option) => option.id === savedFontSize) ? savedFontSize as FontSizeMode : null;
+    const timer = window.setTimeout(() => {
+      if (savedVisited) setVisited(savedVisited);
+      if (savedMode) setFontSize(savedMode);
+    }, 0);
+    return () => window.clearTimeout(timer);
   }, []);
 
   function chooseFontSize(next: FontSizeMode) {
@@ -715,7 +820,7 @@ export default function Home() {
             </div>
           </section>
 
-          <TimingDiagram protocol={protocol} />
+          <TimingDiagram key={protocol.id} protocol={protocol} />
 
           <section className="lesson-block frame-section">
             <div className="section-heading"><span className="section-index">03 · 拆开一帧</span><h3>{protocol.frameTitle}</h3><p>把鼠标停在字段上可查看它的职责；字段宽度仅用于帮助理解，并非严格时间比例。</p></div>
